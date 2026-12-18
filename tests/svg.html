@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>MBro SVG browser checks</title>
+<pre id="result">Checking browser SVG support…</pre>
+<script type="module">
+  import { newDesign } from '../src/core/model.ts';
+  import { buildPlan, StitchCache } from '../src/core/stitch/plan.ts';
+  import { exportSvg, importSvg } from '../src/ui/svgio.ts';
+
+  const result = document.getElementById('result');
+  const check = (condition, message) => {
+    if (!condition) throw new Error(message);
+  };
+  try {
+    const d = newDesign();
+    const [shape] = importSvg(d, `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+      <style>body {display:none} .red {fill:red}</style>
+      <rect class="red" width="90" height="80" stroke="blue" stroke-width="8"/>
+      <g display="none"><circle r="100"/></g>
+      <path visibility="hidden" d="M1 1L4 6" stroke="red"/>
+      <circle r="20" opacity="0"/>
+      <rect width="100" height="100" fill="none"/>
+    </svg>`, false);
+    check(d.objects.length === 1, 'Expected one visible object');
+    check(shape.sp.type === 'tatami' && shape.stroke?.sp.type === 'satinline', 'Expected a fill and a satin outline');
+    const plan = buildPlan(d, new StitchCache());
+    check(plan.colors.join(',') === '#FF0000,#0000FF', 'Incorrect fill or outline colour');
+    const copy = importSvg(newDesign(), exportSvg(d, plan, true), false);
+    check(copy.length === 1 && copy[0].stroke, 'Re-import duplicated the preview or lost the stroke');
+    const paths = importSvg(newDesign(), '<svg><path d="M0 0 L40 0 L40 30 Z M15 5 L20 5 L20 10 Z"/></svg>', false);
+    check(paths[0]?.paths.length === 2, 'Expected a compound path from an HTML snippet');
+    check(!document.querySelector('iframe'), 'Temporary frame was left behind');
+    result.textContent = 'PASS';
+  } catch (error) {
+    result.textContent = 'FAIL — ' + error.message;
+    throw error;
+  }
+</script>
+</html>

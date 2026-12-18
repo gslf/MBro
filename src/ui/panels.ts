@@ -411,10 +411,11 @@ export class Panels {
   private renderColors() {
     const app = this.app, d = app.design;
     const pal = palette(d);
-    const used = new Set(d.objects.map((o) => o.ci));
+    const used = new Set(d.objects.flatMap((o) => o.stroke ? [o.ci, o.stroke.ci] : [o.ci]));
     const rows = pal.map((c, i) => {
       const t = nearestThread(c);
       const picker = h('input', { type: 'color', value: c.toLowerCase(), title: 'Change this colour' });
+      picker.addEventListener('click', (e) => e.stopPropagation());
       picker.addEventListener('change', () => app.edit((dd) => (palette(dd)[i] = picker.value.toUpperCase())));
       return h(
         'div',

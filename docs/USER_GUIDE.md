@@ -17,7 +17,9 @@ Navigation: mouse wheel zooms at the pointer, middle button or `Space`+drag
 pans, `0` fits the design, `/` fits the hoop, `1` shows actual size.
 
 The design is saved automatically in the browser and restored on the next
-visit. Use **File ▸ Save project** to keep a `.mbro` file.
+visit. If the browser runs out of storage, MBro retries without the backdrop.
+The status bar warns you when the backdrop was omitted or the save failed.
+Use **File ▸ Save project** to keep a complete `.mbro` file.
 
 ## 2. A first design
 
@@ -181,7 +183,9 @@ tracing guide for manual digitizing (`D` toggles it).
   second colour to form a gradient.
 - **Break apart** – splits text into letters and compound shapes into parts.
 - **Convert to manual stitches** – freezes the generated stitches so that each
-  needle point can be moved with the Reshape tool.
+  needle point can be moved with the Reshape tool. Thread changes and appliqué
+  pauses split the object into grouped runs. Use **Arrange ▸ Ungroup** to
+  select the runs individually.
 - **Process stitches** – scales density and stitch length of the selection.
 
 ## 8. Layout
@@ -195,9 +199,11 @@ The **Sequence** docker lists objects in sewing order. Drag to reorder, or use
 **Layout ▸ Sequence by colour** (fewest thread changes) and **Optimise
 sequence** (shortest travel between objects of the same colour).
 
-Between two objects of the same colour the travel is sewn as a jump. If it is
-longer than *Trim connectors longer than* (Design settings, default 3 mm), a
-tie-off, trim and tie-in are inserted.
+Short connections between objects of the same colour are sewn as travel
+stitches. Above *Trim connectors longer than* (Design settings, default
+3 mm), MBro trims the thread and jumps to the next object. **Never trim**
+keeps the connection sewn and splits it at the maximum stitch length.
+Imported manual runs retain explicit jumps and trims between paths.
 
 ## 9b. Production tools
 
@@ -290,6 +296,17 @@ same design.
 | Open / import | `.mbro`, `.svg` (shapes), images, and stitch files as manual stitches: `.jef`, `.sew`, `.jpx` (Janome / Elna), `.pes`, `.pec` (Brother), `.dst`, `.exp`, `.xxx` |
 | Export | `.jef`, `.dst`, `.exp`, `.svg`, `.png` |
 | Print | **File ▸ Production worksheet** – preview, size, stitch count, colour sequence, estimated time |
+
+To export part of a design, select its objects and open **Export JEF**,
+**Export DST** or **Export EXP**. Enable **Export selected objects only**.
+The stitch count, dimensions, thread sequence and hoop checks update for the
+visible selection. The optional project download still includes all objects.
+
+SVG import reads basic shapes and paths with solid colours. Closed shapes
+can have both a fill and a stroke. Convert text to paths and expand symbols
+before importing. When reopening an SVG exported by MBro, the importer
+skips the stitch preview for shapes that already have editable outlines.
+Keep the `.mbro` file for exact stitch settings.
 
 See [JEF.md](JEF.md) for transferring designs to the machine.
 

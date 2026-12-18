@@ -3,7 +3,7 @@
 
 import './styles.css';
 import { matAround, matRotate, matScale, bboxValid, reverseNodes } from './core/geom';
-import { Design, EmbObject, FILL_TYPES, HOOPS, OUTLINE_TYPES, STITCH_LABELS, StitchType, StrokeChoice, clone, hoopSize, isFillType, newDesign, palette, defaultParams } from './core/model';
+import { Design, EmbObject, FILL_TYPES, HOOPS, OUTLINE_TYPES, STITCH_LABELS, StitchType, StrokeChoice, clone, ensureColor, hoopSize, isFillType, newDesign, palette, defaultParams } from './core/model';
 import {
   alignObjects,
   breakApart,
@@ -23,7 +23,8 @@ import { COLOR, ST } from './core/stitch/plan';
 import { FONTS, loadFont } from './core/text';
 import { nearestThread } from './core/threads';
 import { registerBuiltinFonts } from './fonts';
-import { App } from './ui/app';
+import { App, STORAGE_KEY } from './ui/app';
+import { readProject } from './core/io/project';
 import {
   arrayDialog,
   blendDialog,
@@ -81,6 +82,7 @@ tools.onTextCreated = () => {
 // Commands
 // ---------------------------------------------------------------------------
 let clipboard: EmbObject[] = [];
+let clipboardColors: string[] = [];
 const sel = () => app.selected();
 const needSel = (n = 1) => {
   if (app.sel.size >= n) return true;
@@ -123,13 +125,14 @@ async function openFiles(files: File[], imageMode: 'ask' | 'trace' | 'backdrop' 
     const base = file.name.replace(/\.[^.]+$/, '');
     try {
       if (ext === 'mbro' || ext === 'json') {
-        const d = JSON.parse(await readFileAs(file, 'text')) as Design;
-        if (d.app !== 'mbro') throw new Error('This is not an MBro project file.');
+        const d = readProject(await readFileAs(file, 'text'));
         await ensureFonts(d);
         for (const o of d.objects) if (o.kind === 'text') regenerateText(o);
+        if (app.dirty && !confirm('Discard unsaved changes and open this project?')) return;
         app.setDesign(d);
       } else if (STITCH_EXTENSIONS.includes(ext)) {
         const f = readStitchFile(file.name, new Uint8Array(await readFileAs(file, 'buffer')));
+        if (!f.c.includes(ST)) throw new Error('No stitches found in this file.');
         app.edit((d) => {
           const objs = importStitchFile(d, f, base);
           app.sel = new Set(objs.map((o) => o.id));
@@ -141,6 +144,7 @@ async function openFiles(files: File[], imageMode: 'ask' | 'trace' | 'backdrop' 
         const text = await readFileAs(file, 'text');
         app.edit((d) => {
           const objs = importSvg(d, text, false);
+          if (!objs.length) throw new Error('No visible SVG shapes with a supported fill or stroke.');
           app.sel = new Set(objs.map((o) => o.id));
         });
         view.fitDesign();
@@ -170,7 +174,7 @@ function placeBackdrop(img: HTMLImageElement, url: string) {
 
 const cmd = {
   newDesign() {
-    if (app.dirty && app.design.objects.length && !confirm('Discard the current design and start a new one?')) return;
+    if (app.dirty && !confirm('Discard the current design and start a new one?')) return;
     app.setDesign(newDesign());
   },
   async open() {
@@ -179,6 +183,7 @@ const cmd = {
   save() {
     download(`${app.design.name || 'design'}.mbro`, JSON.stringify(app.design), 'application/json');
     app.dirty = false;
+    app.emit('status');
   },
   async traceImage() {
     openFiles(await pickFile('image/*'), 'trace');
@@ -190,7 +195,7 @@ const cmd = {
     openFiles(await pickFile('image/*'), 'backdrop');
   },
   exportMachine: (fmt: 'jef' | 'dst' | 'exp' = 'jef') => exportDialog(app, view, fmt),
-  exportSvg: () => download(`${app.design.name || 'design'}.svg`, exportSvg(app.design, app.plan, true), 'image/svg+xml'),
+  exportSvg: () => download(`${app.design.name || 'design'}.svg`, exportSvg(app.design, app.currentPlan(), true), 'image/svg+xml'),
   exportPng() {
     view.renderImage(12).toBlob((b) => b && download(`${app.design.name || 'design'}.png`, b, 'image/png'));
   },
@@ -199,6 +204,7 @@ const cmd = {
   },
   copy() {
     clipboard = clone(sel());
+    clipboardColors = palette(app.design).slice();
   },
   cut() {
     cmd.copy();
@@ -208,13 +214,18 @@ const cmd = {
     if (!clipboard.length) return;
     app.edit((d) => {
       const groups = new Map<number, number>();
+      const pasteColor = (index: number) => {
+        const hex = clipboardColors[index] ?? '#000000';
+        return palette(d)[index] === hex ? index : ensureColor(d, hex);
+      };
       const copies = clone(clipboard).map((o) => {
         o.id = d.nextId++;
         if (o.group) {
           if (!groups.has(o.group)) groups.set(o.group, d.nextGroup++);
           o.group = groups.get(o.group)!;
         }
-        o.ci = Math.min(o.ci, palette(d).length - 1);
+        o.ci = pasteColor(o.ci);
+        if (o.stroke) o.stroke.ci = pasteColor(o.stroke.ci);
         return o;
       });
       transformObjects(copies, [1, 0, 0, 1, 4, 4]);
@@ -269,7 +280,7 @@ const cmd = {
   },
   toManual() {
     if (!needSel()) return;
-    const plan = app.plan;
+    const plan = app.currentPlan();
     app.edit((d) => {
       const r = toManualStitches(d, sel(), plan);
       app.sel = new Set(r.map((o) => o.id));
@@ -284,6 +295,7 @@ const cmd = {
         if (isFillType(type) && !o.paths.some((p) => p.closed)) o.paths.forEach((p) => (p.closed = true));
         const a = o.sp.angle;
         o.sp = defaultParams(type);
+        if (type === 'none') delete o.stroke;
         o.sp.angle = a;
       }),
     );
@@ -524,7 +536,7 @@ for (const r of RAIL) {
     continue;
   }
   const [id, title, label] = r;
-  const b = h('button', { class: 'tool', title, onclick: () => (id === 'image' ? cmd.traceImage() : app.setTool(id)) });
+  const b = h('button', { class: id === app.tool ? 'tool active' : 'tool', title, onclick: () => (id === 'image' ? cmd.traceImage() : app.setTool(id)) });
   b.innerHTML = `<svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round">${ICON[id]}</svg><span>${label}</span>`;
   rail.appendChild(b);
   railButtons.set(id, b);
@@ -557,7 +569,6 @@ function renderContext() {
   };
   const nodeBtn = (label: string, op: string, title: string) => h('button', { class: 'btn sm', title, onclick: () => tools.nodeOp(op) }, label);
   const hoopSel = h('select', { title: 'Hoop', onchange: (e: Event) => { const v = (e.target as HTMLSelectElement).value; if (v === 'custom') settingsDialog(app, view); else { app.edit((dd) => (dd.hoop = { ...HOOPS.find((x) => x.id === v)! })); view.fitHoop(); } } }, HOOPS.map((x) => h('option', { value: x.id, selected: x.id === d.hoop.id }, x.name)));
-  const col = palette(d)[app.curColor] ?? '#000000';
   const ctxItems: (HTMLElement | null)[] = [
     h('div', { class: 'grp' }, h('button', { class: 'btn sm', onclick: () => app.undo(), disabled: !app.canUndo, title: 'Undo (Ctrl+Z)' }, '↶'), h('button', { class: 'btn sm', onclick: () => app.redo(), disabled: !app.canRedo, title: 'Redo (Ctrl+Y)' }, '↷')),
     h('div', { class: 'grp' }, h('span', { class: 'cap' }, 'Fill'), fillSel, colorChip(app.curColor, 'Fill colour', (i) => (app.curColor = i))),
@@ -669,7 +680,9 @@ const stZoom = h('span');
 statusbar.append(stMsg, stPos, stInfo, stZoom);
 function renderStatus() {
   const s = app.plan.stats;
-  stMsg.textContent = app.status || tools.active.hint;
+  stMsg.textContent = app.saveWarning || app.status || tools.active.hint;
+  stMsg.title = app.saveWarning;
+  stMsg.classList.toggle('bad', !!app.saveWarning);
   stPos.textContent = `X ${tools.cursor.x.toFixed(1)}  Y ${(-tools.cursor.y).toFixed(1)} mm`;
   const hoop = hoopSize(app.design);
   const fits = s.stitches === 0 || (s.x0 >= -hoop.w / 2 && s.x1 <= hoop.w / 2 && s.y0 >= -hoop.h / 2 && s.y1 <= hoop.h / 2);
@@ -808,8 +821,9 @@ window.addEventListener('keyup', (ev) => {
   if (ev.key === ' ') tools.spaceDown = false;
 });
 window.addEventListener('beforeunload', (e) => {
-  if (app.dirty && app.design.objects.length) e.preventDefault();
+  if (app.dirty) e.preventDefault();
 });
+window.addEventListener('pagehide', () => app.flushAutosave());
 
 // drag & drop files
 window.addEventListener('dragover', (e) => e.preventDefault());
@@ -829,22 +843,22 @@ window.addEventListener('paste', (e) => {
 // ---------------------------------------------------------------------------
 (async () => {
   await loadFont(FONTS[0].id);
-  let restored = false;
   try {
-    const raw = localStorage.getItem('mbro.autosave.v1');
-    if (raw) await ensureFonts(JSON.parse(raw));
-    restored = app.restoreAutosave();
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const d = readProject(raw);
+      await ensureFonts(d);
+      for (const o of d.objects) if (o.kind === 'text') regenerateText(o);
+      if (!app.dirty) {
+        app.setDesign(d);
+        if (d.objects.length || d.bg) app.setStatus('Restored the design you were working on.');
+      }
+    }
   } catch {
-    /* ignore a broken autosave */
+    app.setStatus('Could not restore the browser autosave. Open a saved .mbro project.');
   }
   view.fitHoop();
-  if (restored) {
-    for (const o of app.design.objects) if (o.kind === 'text') regenerateText(o);
-    app.emit('design');
-    view.fitDesign();
-    app.setStatus('Restored the design you were working on.');
-  }
-  app.emit('tool', 'design', 'view');
+  app.emit('view', 'panel');
   // preload the remaining fonts in the background
   for (const f of FONTS) loadFont(f.id).catch(() => undefined);
 })();

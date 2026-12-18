@@ -58,7 +58,7 @@ interface CacheEntry {
 export class StitchCache {
   private map = new Map<number, CacheEntry>();
   get(obj: EmbObject, hint: Pt | null): Block[] {
-    const h = obj.sp.closestJoin && hint ? `${hint.x.toFixed(1)},${hint.y.toFixed(1)}` : '';
+    const h = (obj.sp.closestJoin || obj.stroke?.sp.closestJoin) && hint ? `${hint.x},${hint.y}` : '';
     const key = h + '|' + JSON.stringify([obj.kind, obj.paths, obj.sp, obj.stroke?.sp]);
     const e = this.map.get(obj.id);
     if (e && e.key === key) return e.blocks;
@@ -89,7 +89,10 @@ function conditionBlock(pts: Pt[], minLen: number, maxLen: number): Pt[] {
       const q = out[out.length - 1];
       const d = dist(p, q);
       if (d < minLen) {
-        if (i === pts.length - 1 && out.length > 1 && dist(out[out.length - 2], p) >= minLen) out[out.length - 1] = p; // keep the true end point
+        if (i === pts.length - 1 && out.length > 1) {
+          const endLen = dist(out[out.length - 2], p);
+          if (endLen >= minLen && endLen <= maxLen) out[out.length - 1] = p;
+        }
         continue;
       }
       if (d > maxLen) {
@@ -104,6 +107,7 @@ function conditionBlock(pts: Pt[], minLen: number, maxLen: number): Pt[] {
 
 interface FlatBlock {
   pts: Pt[];
+  travelBefore?: 'jump' | 'trim';
   obj: EmbObject;
   color: string;
   underlay: boolean;
@@ -113,6 +117,8 @@ interface FlatBlock {
 
 export function buildPlan(d: Design, cache: StitchCache, only?: Set<number>): Plan {
   const s = d.settings;
+  const maxLen = Math.min(12.7, s.maxStitch);
+  if (!(maxLen > 0)) throw new Error('Maximum stitch length must be positive.');
   const flat: FlatBlock[] = [];
   let hint: Pt | null = null;
   const ids = new Set<number>();
@@ -121,15 +127,14 @@ export function buildPlan(d: Design, cache: StitchCache, only?: Set<number>): Pl
     if (!obj.visible || (obj.sp.type === 'none' && !obj.stroke)) continue;
     if (only && !only.has(obj.id)) continue;
     const blocks = cache.get(obj, hint);
-    let first = true;
     const startIdx = flat.length;
     for (const b of blocks) {
-      const pts = obj.kind === 'manual' ? conditionBlock(b.pts, 0.05, Math.min(12.7, s.maxStitch)) : conditionBlock(b.pts, s.minStitch, Math.min(12.7, s.maxStitch));
-      if (pts.length < 2) continue;
-      flat.push({ pts, obj, color: b.stroke && obj.stroke ? palette(d)[obj.stroke.ci] ?? '#000000' : colorOf(d, obj), underlay: !!b.underlay, stopBefore: !!b.stopBefore, lastOfObject: false });
-      first = false;
+      const manual = obj.kind === 'manual';
+      const pts = conditionBlock(b.pts, manual ? 0 : s.minStitch, maxLen);
+      if (pts.length < (manual ? 1 : 2)) continue;
+      const color = b.stroke && obj.stroke ? palette(d)[obj.stroke.ci] ?? '#000000' : colorOf(d, obj);
+      flat.push({ pts, obj, color, travelBefore: b.travelBefore, underlay: !!b.underlay, stopBefore: !!b.stopBefore, lastOfObject: false });
     }
-    void first;
     if (flat.length > startIdx) {
       flat[flat.length - 1].lastOfObject = true;
       const lp = flat[flat.length - 1].pts;
@@ -148,7 +153,7 @@ export function buildPlan(d: Design, cache: StitchCache, only?: Set<number>): Pl
   };
 
   // connector before each block
-  type Conn = 'start' | 'stitch' | 'trim' | 'color' | 'stop';
+  type Conn = 'start' | 'stitch' | 'jump' | 'trim' | 'color' | 'stop';
   const conn: Conn[] = [];
   for (let i = 0; i < flat.length; i++) {
     const b = flat[i];
@@ -160,6 +165,7 @@ export function buildPlan(d: Design, cache: StitchCache, only?: Set<number>): Pl
     const prevEnd = prev.pts[prev.pts.length - 1];
     if (b.color !== prev.color) conn.push('color');
     else if (b.stopBefore || (prev.lastOfObject && prev.obj.stopAfter)) conn.push('stop');
+    else if (!prev.lastOfObject && b.travelBefore) conn.push(b.travelBefore);
     else {
       const gap = dist(prevEnd, b.pts[0]);
       const rule = prev.lastOfObject ? prev.obj.trimAfter ?? 'auto' : 'auto';
@@ -178,22 +184,23 @@ export function buildPlan(d: Design, cache: StitchCache, only?: Set<number>): Pl
     if (c === 'start') {
       plan.colors.push(b.color);
       push(p0.x, p0.y, JUMP, id, u);
-    } else if (c === 'color') {
+    } else if (c === 'stitch') {
+      // Travel stitches also have to respect the machine's length limit.
       const last = plan.x.length - 1;
-      push(plan.x[last], plan.y[last], COLOR, id, u);
-      plan.colors.push(b.color);
-      push(p0.x, p0.y, JUMP, id, u);
-    } else if (c === 'stop') {
+      const from = { x: plan.x[last], y: plan.y[last] };
+      const steps = Math.ceil(dist(from, p0) / maxLen);
+      for (let k = 1; k < steps; k++) {
+        const q = lerp(from, p0, k / steps);
+        push(q.x, q.y, ST, id, u);
+      }
+    } else {
       const last = plan.x.length - 1;
-      push(plan.x[last], plan.y[last], STOP, id, u);
-      push(p0.x, p0.y, JUMP, id, u);
-    } else if (c === 'trim') {
-      const last = plan.x.length - 1;
-      push(plan.x[last], plan.y[last], TRIM, id, u);
+      if (c !== 'jump') push(plan.x[last], plan.y[last], c === 'color' ? COLOR : c === 'stop' ? STOP : TRIM, id, u);
+      if (c === 'color') plan.colors.push(b.color);
       push(p0.x, p0.y, JUMP, id, u);
     }
     const fresh = c !== 'stitch';
-    if (fresh) push(p0.x, p0.y, ST, id, u);
+    push(p0.x, p0.y, ST, id, u);
     if (fresh && b.obj.sp.tieIn && b.obj.kind !== 'manual') {
       const p1 = b.pts[1];
       const l = dist(p0, p1) || 1;
@@ -202,7 +209,7 @@ export function buildPlan(d: Design, cache: StitchCache, only?: Set<number>): Pl
       push(q.x, q.y, ST, id, u);
       push(p0.x, p0.y, ST, id, u);
     }
-    for (let k = fresh ? 1 : 0; k < b.pts.length; k++) push(b.pts[k].x, b.pts[k].y, ST, id, u);
+    for (let k = 1; k < b.pts.length; k++) push(b.pts[k].x, b.pts[k].y, ST, id, u);
     const nextC = conn[i + 1];
     const ends = i === flat.length - 1 || nextC !== 'stitch';
     if (ends && b.obj.sp.tieOff && b.obj.kind !== 'manual') {

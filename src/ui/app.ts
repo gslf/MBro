@@ -1,7 +1,7 @@
 // Application state: the open design, selection, view options, undo history
 // and the current stitch plan.
 
-import { Design, EmbObject, StitchType, StrokeChoice, clone, newDesign } from '../core/model';
+import { Design, EmbObject, StitchType, StrokeChoice, clone, newDesign, palette } from '../core/model';
 import { Plan, StitchCache, buildPlan } from '../core/stitch/plan';
 import { regenerateText } from '../core/ops';
 
@@ -22,7 +22,7 @@ export interface ShowFlags {
 
 export type Listener = (what: Set<string>) => void;
 
-const STORAGE_KEY = 'mbro.autosave.v1';
+export const STORAGE_KEY = 'mbro.autosave.v1';
 
 export class App {
   design: Design = newDesign();
@@ -46,6 +46,7 @@ export class App {
   dragging = false;
   dirty = false;
   status = '';
+  saveWarning = '';
   snap = false;
 
   private undoStack: Design[] = [];
@@ -89,30 +90,44 @@ export class App {
     this.autosave();
   }
 
+  /** Synchronous commands can run before the next animation frame. */
+  currentPlan(): Plan {
+    if (this.planDirty) this.replan();
+    return this.plan;
+  }
+
   private snapshot(): Design {
-    const bg = this.design.bg;
-    this.design.bg = null;
-    const c = clone(this.design);
-    this.design.bg = bg;
-    c.bg = bg; // background images are immutable and shared between snapshots
-    return c;
+    const { bg, ...rest } = this.design;
+    return { ...clone(rest), bg: bg && { ...bg } };
   }
 
   /** Runs an edit with an undo snapshot taken first. */
   edit(fn: (d: Design) => void) {
-    this.pushUndo();
-    fn(this.design);
+    const before = this.snapshot();
+    const selection = new Set(this.sel);
+    try {
+      fn(this.design);
+    } catch (error) {
+      this.design = before;
+      this.sel = selection;
+      this.emit('design', 'sel');
+      throw error;
+    }
+    this.pushUndo(before);
     this.afterEdit();
   }
 
-  pushUndo() {
-    this.undoStack.push(this.snapshot());
+  pushUndo(before = this.snapshot()) {
+    this.undoStack.push(before);
     if (this.undoStack.length > 80) this.undoStack.shift();
     this.redoStack = [];
   }
 
   afterEdit() {
     this.dirty = true;
+    const last = palette(this.design).length - 1;
+    this.curColor = Math.min(this.curColor, last);
+    this.curStrokeColor = Math.min(this.curStrokeColor, last);
     // drop selection entries that no longer exist
     const ids = new Set(this.design.objects.map((o) => o.id));
     for (const id of [...this.sel]) if (!ids.has(id)) this.sel.delete(id);
@@ -143,15 +158,19 @@ export class App {
   }
 
   setDesign(d: Design) {
-    this.design = d;
     for (const o of d.objects) if (o.kind === 'text' && o.paths.length === 0) regenerateText(o);
+    this.design = d;
     this.undoStack = [];
     this.redoStack = [];
     this.sel.clear();
     this.cache.clear();
     this.dirty = false;
+    this.status = '';
+    this.saveWarning = '';
     this.sim.on = false;
+    this.sim.playing = false;
     this.curColor = 0;
+    this.curStrokeColor = Math.min(4, palette(d).length - 1);
     this.emit('design', 'sel', 'view', 'fit');
   }
 
@@ -185,29 +204,30 @@ export class App {
   private saveTimer = 0;
   private autosave() {
     clearTimeout(this.saveTimer);
-    this.saveTimer = window.setTimeout(() => {
-      try {
-        const bg = this.design.bg;
-        // large reference images are not autosaved
-        if (bg && bg.src.length > 1_500_000) this.design.bg = null;
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(this.design));
-        this.design.bg = bg;
-      } catch {
-        /* storage full or unavailable */
-      }
-    }, 800);
+    this.saveTimer = window.setTimeout(() => this.flushAutosave(), 800);
   }
 
-  restoreAutosave(): boolean {
-    try {
-      const s = localStorage.getItem(STORAGE_KEY);
-      if (!s) return false;
-      const d = JSON.parse(s) as Design;
-      if (d.app !== 'mbro' || !Array.isArray(d.objects)) return false;
-      this.setDesign(d);
-      return d.objects.length > 0;
-    } catch {
-      return false;
+  flushAutosave() {
+    if (!this.saveTimer && !this.planDirty) return;
+    clearTimeout(this.saveTimer);
+    this.saveTimer = 0;
+    const save = (d: Design) => {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(d));
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    let warning = '';
+    if (!save(this.design)) {
+      warning = this.design.bg && save({ ...this.design, bg: null })
+        ? 'Backdrop omitted from autosave. Save the .mbro project to keep it.'
+        : 'Autosave failed. Save the .mbro project to keep your changes.';
+    }
+    if (this.saveWarning !== warning) {
+      this.saveWarning = warning;
+      this.emit('status');
     }
   }
 }

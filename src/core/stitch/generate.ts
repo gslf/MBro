@@ -32,6 +32,7 @@ import { motifById } from './motifs';
 
 export interface Block {
   pts: Pt[];
+  travelBefore?: 'jump' | 'trim';
   /** A machine STOP is inserted before this block (appliqué steps). */
   stopBefore?: boolean;
   underlay?: boolean;
@@ -1022,11 +1023,7 @@ function generateMain(obj: EmbObject, hint: Pt | null): Block[] {
   if (sp.type === 'none') return [];
 
   if (obj.kind === 'manual' || sp.type === 'manual') {
-    for (const p of obj.paths) {
-      b.cut();
-      for (const n of p.nodes) b.to(n);
-    }
-    return b.finish();
+    return obj.paths.map((p) => ({ pts: p.nodes.map(({ x, y }) => ({ x, y })), travelBefore: p.travelBefore }));
   }
 
   if (obj.kind === 'column' || sp.type === 'column') {

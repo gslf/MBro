@@ -36,7 +36,7 @@ interface DialogButton {
   action?: () => boolean | void | Promise<boolean | void>;
 }
 
-export function openDialog(title: string, body: HTMLElement, buttons: DialogButton[], cls = ''): { close: () => void; el: HTMLElement } {
+export function openDialog(title: string, body: HTMLElement, buttons: DialogButton[], cls = '') {
   const back = h('div', { class: 'modal-back' });
   const close = () => {
     back.remove();
@@ -72,7 +72,8 @@ export function openDialog(title: string, body: HTMLElement, buttons: DialogButt
   back.appendChild(el);
   back.addEventListener('mousedown', (e) => e.target === back && close());
   document.body.appendChild(back);
-  return { close, el };
+  const primary = el.querySelector<HTMLButtonElement>('footer .primary');
+  return { close, el, enablePrimary(enabled: boolean) { if (primary) primary.disabled = !enabled; } };
 }
 
 export function message(title: string, text: string) {
@@ -197,8 +198,11 @@ export function vectorizeDialog(app: App, view: View, img: HTMLImageElement, dat
 
   const run = () => {
     clearTimeout(timer);
+    result = null;
+    dialog.enablePrimary(false);
     stats.textContent = 'Tracing…';
     timer = window.setTimeout(() => {
+      if (!canvas.isConnected) return;
       const t0 = performance.now();
       try {
         result = vectorize(raw(), p);
@@ -207,6 +211,8 @@ export function vectorizeDialog(app: App, view: View, img: HTMLImageElement, dat
         return;
       }
       const r = result;
+      const updateAction = () => dialog.enablePrimary(result === r && r.layers.some((l) => !omitted.has(l.color)));
+      updateAction();
       stats.textContent = `${r.layers.length} colours · ${r.shapeCount} shapes · ${r.nodeCount} nodes · ${p.widthMm} × ${(p.widthMm * aspect).toFixed(0)} mm · ${(performance.now() - t0).toFixed(0)} ms`;
       clear(layerBox);
       for (const l of r.layers) {
@@ -219,6 +225,7 @@ export function vectorizeDialog(app: App, view: View, img: HTMLImageElement, dat
             if (omitted.has(l.color)) omitted.delete(l.color);
             else omitted.add(l.color);
             chip.classList.toggle('off');
+            updateAction();
             paint();
           },
         });
@@ -331,7 +338,7 @@ export function vectorizeDialog(app: App, view: View, img: HTMLImageElement, dat
   );
   const body = h('div', { class: 'trace' }, controls, h('div', { class: 'trace-right' }, modeBar, h('div', { class: 'trace-view' }, canvas), h('div', { class: 'trace-foot' }, stats, layerBox, h('small', null, 'Click a colour to leave it out.'))));
   build();
-  openDialog(
+  const dialog = openDialog(
     'Auto-digitize / vectorize image',
     body,
     [
@@ -353,40 +360,50 @@ export function vectorizeDialog(app: App, view: View, img: HTMLImageElement, dat
     ],
     'wide',
   );
-  setTimeout(run, 50);
+  run();
 }
 
 // ---------------------------------------------------------------------------
 // Export
 // ---------------------------------------------------------------------------
 export function exportDialog(app: App, view: View, initial: 'jef' | 'dst' | 'exp' = 'jef') {
-  const d = app.design, plan = app.plan, s = plan.stats;
-  if (!s.stitches) {
+  const d = app.design, full = app.currentPlan();
+  if (!full.stats.stitches) {
     message('Nothing to export', 'The design has no stitches yet. Digitize some objects first.');
     return;
   }
   let format = initial;
   let name = (d.name || 'DESIGN').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 8).toUpperCase().replace(/[^A-Z0-9]/g, '') || 'DESIGN';
   let trims = true, trimCount = 3, center = true, alsoProject = false;
+  const selected = new Set(app.sel);
+  let plan = full;
+  let subset: typeof full | undefined;
   const hoop = d.hoop; // the machine always sees the hoop in its native orientation
   const fitsAs = (w: number, hh: number) => w <= hoop.w && hh <= hoop.h;
   // Janome / Elna machines do not rotate designs to suit the hoop: do it in the file
-  let rotate = d.hoopRotated || (!fitsAs(s.width, s.height) && fitsAs(s.height, s.width));
+  const autoRotate = (s: typeof full.stats) => d.hoopRotated || (!fitsAs(s.width, s.height) && fitsAs(s.height, s.width));
+  let rotate = autoRotate(plan.stats);
   const body = h('div');
   const render = () => {
     clear(body);
     const warn: string[] = [];
+    const s = plan.stats;
+    dialog.enablePrimary(s.stitches > 0);
     const cx = center ? 0 : (s.x0 + s.x1) / 2, cy = center ? 0 : (s.y0 + s.y1) / 2;
     const dw = rotate ? s.height : s.width, dh = rotate ? s.width : s.height;
+    const requiredW = dw + 2 * Math.abs(rotate ? cy : cx), requiredH = dh + 2 * Math.abs(rotate ? cx : cy);
+    if (!s.stitches) warn.push('The selected objects have no visible stitches. Choose the whole design to export.');
     if (!fitsAs(dw, dh)) warn.push(`The design (${dw.toFixed(1)} × ${dh.toFixed(1)} mm as exported) is larger than the hoop (${hoop.w} × ${hoop.h} mm). Use Production ▸ Multi-hooping to split it.`);
-    else if (!center && (Math.abs(cx) + s.width / 2 > hoopSize(d).w / 2 || Math.abs(cy) + s.height / 2 > hoopSize(d).h / 2)) warn.push('The design is off-centre and crosses the hoop edge.');
-    if (format === 'jef' && !JEF_HOOPS.some((x) => dw <= x.w && dh <= x.h)) warn.push('Larger than the biggest hoop a JEF file can declare (200 × 200 mm). Some newer machines still load it with a hoop warning, older ones refuse it. Alternatives: Multi-hooping, or DST export plus the worksheet for colours.');
+    else if (!fitsAs(requiredW, requiredH)) warn.push('The design is off-centre and crosses the hoop edge.');
+    if (format === 'jef' && !JEF_HOOPS.some((x) => requiredW <= x.w && requiredH <= x.h)) warn.push('The exported stitches cross the largest JEF hoop (200 × 200 mm). Centre the design or use Multi-hooping.');
     if (format === 'jef' && s.stitches > 100000) warn.push(`${s.stitches.toLocaleString('en-US')} stitches: other JEF software caps files at 100,000 stitches and some machines refuse bigger ones.`);
     if (format === 'jef' && s.colorChanges + s.stops > 254) warn.push('More than 254 thread changes / stops: too many for a JEF file.');
-    if (format === 'jef' && !/^[A-Z0-9]{1,8}$/.test(name)) warn.push('For Janome / Elna machines keep the file name to 8 letters or digits, without spaces or symbols; other names may not be listed on the machine.');
+    const nameWarning = h('p', { class: 'warn' }, 'Use up to 8 capital letters or digits for Janome / Elna machines.');
+    const checkName = () => { nameWarning.hidden = format !== 'jef' || /^[A-Z0-9]{1,8}$/.test(name); };
+    checkName();
     const threads = jefPalette(plan.colors).map((i) => threadByIndex(i)!);
     const input = h('input', { type: 'text', value: name, maxLength: 24 });
-    input.addEventListener('input', () => (name = input.value));
+    input.addEventListener('input', () => { name = input.value; checkName(); });
     input.addEventListener('keydown', (e) => e.stopPropagation());
     const items: (HTMLElement | null)[] = [
       selectField('Format', format, [['jef', 'Janome / Elna (.jef)'], ['dst', 'Tajima (.dst)'], ['exp', 'Melco / Bernina (.exp)']], (v) => {
@@ -394,6 +411,12 @@ export function exportDialog(app: App, view: View, initial: 'jef' | 'dst' | 'exp
         render();
       }),
       h('label', { class: 'field' }, h('span', null, 'File name'), h('div', { class: 'input' }, input, h('em', null, '.' + format))),
+      nameWarning,
+      selected.size ? checkField('Export selected objects only', plan !== full, (v) => {
+        plan = v ? (subset ??= buildPlan(d, new StitchCache(), selected)) : full;
+        rotate = autoRotate(plan.stats);
+        render();
+      }, 'Recalculate the stitch sequence and thread list for the visible selection.') : null,
       checkField('Rotate 90° for the hoop', rotate, (v) => { rotate = v; render(); }, 'Janome / Elna machines never rotate a design: a landscape design for a portrait hoop must be turned in the file. Switched on automatically when the hoop is rotated in Design settings or the design only fits turned.'),
       checkField('Centre design in hoop', center, (v) => { center = v; render(); }, 'Recommended: the machine places the design centre at the hoop centre.'),
       format === 'jef' ? checkField('Write trim commands', trims, (v) => { trims = v; render(); }, 'Trims are written as zero-length jumps, which Janome/Elna machines with a thread cutter interpret as a cut.') : null,
@@ -402,21 +425,21 @@ export function exportDialog(app: App, view: View, initial: 'jef' | 'dst' | 'exp
         'table',
         { class: 'info' },
         h('tr', null, h('th', null, 'Stitches'), h('td', null, s.stitches.toLocaleString('en-US'))),
-        h('tr', null, h('th', null, 'Size'), h('td', null, `${s.width.toFixed(1)} × ${s.height.toFixed(1)} mm`)),
+        h('tr', null, h('th', null, 'Export size'), h('td', null, `${dw.toFixed(1)} × ${dh.toFixed(1)} mm`)),
         h('tr', null, h('th', null, 'Colour changes'), h('td', null, String(s.colorChanges))),
+        h('tr', null, h('th', null, 'Stops'), h('td', null, String(s.stops))),
         h('tr', null, h('th', null, 'Estimated time'), h('td', null, fmtTime(s.time))),
       ),
       format === 'jef'
         ? h('div', { class: 'thread-list' }, h('b', null, 'Thread sequence written to the file'), threads.map((t, i) => h('div', null, h('i', { class: 'swatch', style: { background: t.rgb } }), ` ${i + 1}. ${t.name} — Janome ${t.code}`)))
         : h('p', { class: 'hint' }, 'DST and EXP files do not store thread colours; use the worksheet for the colour sequence.'),
-      checkField('Also save the editable project (.mbro)', alsoProject, (v) => (alsoProject = v), 'A stitch file cannot be edited like the project. Keep the .mbro as your master copy.'),
+      checkField('Also save the full project (.mbro)', alsoProject, (v) => (alsoProject = v), 'A stitch file cannot be edited like the project. Keep the .mbro as your master copy.'),
       ...warn.map((w) => h('p', { class: 'warn' }, w)),
       format === 'jef' ? h('p', { class: 'hint' }, 'Copy the file to a FAT32 USB stick, into the EMB/Embf folder that the machine creates when it formats or first reads the stick. Short, plain file names (letters and digits) are the safest.') : null,
     ];
     body.append(...(items.filter(Boolean) as HTMLElement[]));
   };
-  render();
-  openDialog(
+  const dialog = openDialog(
     'Export machine file',
     body,
     [
@@ -425,6 +448,7 @@ export function exportDialog(app: App, view: View, initial: 'jef' | 'dst' | 'exp
         label: 'Export',
         primary: true,
         action: () => {
+          if (!plan.stats.stitches) return false;
           const file = (name.trim() || 'DESIGN') + '.' + format;
           const pl = rotate ? rotatePlan(plan) : plan;
           const bytes = format === 'jef' ? writeJef(pl, { trims, trimCount, center, hoop }) : format === 'dst' ? writeDst(pl, name, center) : writeExp(pl, center);
@@ -436,6 +460,7 @@ export function exportDialog(app: App, view: View, initial: 'jef' | 'dst' | 'exp
     ],
     'narrow',
   );
+  render();
   void view;
 }
 
@@ -634,7 +659,7 @@ export function teamNamesDialog(app: App) {
 // Production worksheet
 // ---------------------------------------------------------------------------
 export function worksheet(app: App, view: View) {
-  const d = app.design, s = app.plan.stats;
+  const d = app.design, s = app.currentPlan().stats;
   const img = view.renderImage(8).toDataURL('image/png');
   const threads = jefPalette(app.plan.colors).map((i) => threadByIndex(i)!);
   const hoop = hoopSize(d);

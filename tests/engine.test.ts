@@ -1,11 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { writeFileSync } from 'node:fs';
 import { newDesign, makeObject, FILL_TYPES, OUTLINE_TYPES, Design } from '../src/core/model';
-import { StitchCache, buildPlan, ST, JUMP, TRIM, COLOR, STOP } from '../src/core/stitch/plan';
+import { StitchCache, buildPlan, ST, TRIM, COLOR, STOP } from '../src/core/stitch/plan';
 import { readJef, writeJef, writeDst, readDst, writeExp, readExp } from '../src/core/io/stitchfile';
 import { Path } from '../src/core/geom';
 
-const rect = (x: number, y: number, w: number, h: number): Path => ({ closed: true, nodes: [{ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }] });
 const circle = (cx: number, cy: number, r: number): Path => ({ closed: true, nodes: Array.from({ length: 12 }, (_, i) => ({ x: cx + r * Math.cos((i * Math.PI) / 6), y: cy + r * Math.sin((i * Math.PI) / 6), c: true })) });
 
 function sample(): Design {
@@ -37,18 +35,15 @@ describe('stitch engine', () => {
     const per = new Map<number, number>();
     for (let i = 0; i < plan.c.length; i++) if (plan.c[i] === ST) per.set(plan.o[i], (per.get(plan.o[i]) ?? 0) + 1);
     for (const o of d.objects) {
-      console.log(o.sp.type.padEnd(12), per.get(o.id) ?? 0);
       expect(per.get(o.id) ?? 0, o.sp.type).toBeGreaterThan(5);
     }
     for (const v of [...plan.x, ...plan.y]) expect(Number.isFinite(v)).toBe(true);
   });
   it('respects the maximum stitch length', () => {
     expect(plan.stats.maxStitch).toBeLessThanOrEqual(12.01);
-    console.log(JSON.stringify({ ...plan.stats, perColor: plan.stats.perColor.length }));
   });
   it('round-trips through JEF', () => {
     const bytes = writeJef(plan, { center: false, date: new Date(2026, 0, 2, 3, 4, 5) });
-    writeFileSync('/tmp/claude-1000/s/614731111217/scratchpad/out/sample.jef', bytes);
     const f = readJef(bytes);
     const count = (a: number[], v: number) => a.filter((q) => q === v).length;
     expect(count(f.c, ST)).toBe(count(plan.c, ST));
@@ -73,6 +68,5 @@ describe('stitch engine', () => {
     expect(count(dst.c, COLOR)).toBe(count(plan.c, COLOR) + count(plan.c, STOP));
     const exp = readExp(writeExp(plan, false));
     expect(count(exp.c, ST)).toBe(count(plan.c, ST));
-    void JUMP;
   });
 });

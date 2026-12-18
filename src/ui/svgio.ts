@@ -1,8 +1,8 @@
 // SVG import (via the browser's own SVG geometry engine) and export.
 
 import { PNode, Path, Pt, segmentBezier, simplify } from '../core/geom';
-import { Design, EmbObject, colorOf, ensureColor, hoopSize, isFillType, makeObject } from '../core/model';
-import { Plan, ST } from '../core/stitch/plan';
+import { Design, EmbObject, colorOf, ensureColor, hoopSize, isFillType, makeStyledObject, palette } from '../core/model';
+import { COLOR, Plan, ST } from '../core/stitch/plan';
 import { rgbToHex } from '../core/threads';
 
 function cssToHex(c: string): string | null {
@@ -27,22 +27,48 @@ function toNodes(pts: Pt[], closed: boolean): PNode[] {
 
 /** Imports the geometry of an SVG document as design objects (fills and outlines). */
 export function importSvg(d: Design, text: string, asArtwork: boolean): EmbObject[] {
-  const doc = new DOMParser().parseFromString(text, 'image/svg+xml');
-  const root = doc.documentElement as unknown as SVGSVGElement;
-  if (!root || root.nodeName.toLowerCase() !== 'svg') throw new Error('Not an SVG file');
-  const host = document.createElement('div');
-  host.style.cssText = 'position:absolute;left:-99999px;top:0;width:1000px;height:1000px;visibility:hidden;overflow:hidden';
-  const svg = document.importNode(root, true) as unknown as SVGSVGElement;
-  host.appendChild(svg);
+  const parser = new DOMParser();
+  let root = parser.parseFromString(text, 'image/svg+xml').documentElement;
+  const ns = 'http://www.w3.org/2000/svg';
+  if (root.localName === 'svg' && !root.namespaceURI) {
+    // SVG snippets copied from HTML often omit the XML namespace.
+    root.setAttribute('xmlns', ns);
+    root = parser.parseFromString(new XMLSerializer().serializeToString(root), 'image/svg+xml').documentElement;
+  }
+  if (root.localName !== 'svg' || root.namespaceURI !== ns) throw new Error('Not an SVG file');
+  // Measure in an isolated document. visibility:hidden would be inherited by
+  // every shape. Keep SVG styles, scripts and external resources out of the app.
+  const host = document.createElement('iframe');
+  host.setAttribute('sandbox', 'allow-same-origin');
+  host.style.cssText = 'position:fixed;left:-99999px;top:0;width:1000px;height:1000px;pointer-events:none';
   document.body.appendChild(host);
   const items: { paths: { pts: Pt[]; closed: boolean }[]; fill: string | null; stroke: string | null; strokeW: number }[] = [];
   try {
+    const frame = host.contentDocument!;
+    const policy = frame.createElement('meta');
+    policy.httpEquiv = 'Content-Security-Policy';
+    policy.content = "default-src 'none'; style-src 'unsafe-inline'";
+    frame.head.appendChild(policy);
+    for (const wrapper of [frame.documentElement, frame.body]) {
+      wrapper.style.cssText = 'all:initial!important;display:block!important;width:100%!important;height:100%!important';
+    }
+    const svg = frame.importNode(root, true);
+    svg.querySelectorAll('script,foreignObject,image,use,animate,animateTransform,set,[data-mbro-preview]').forEach((el) => el.remove());
+    frame.body.appendChild(svg);
+    const style = (node: Element) => frame.defaultView!.getComputedStyle(node);
     const els = svg.querySelectorAll<SVGGeometryElement>('path,rect,circle,ellipse,line,polyline,polygon');
     els.forEach((el) => {
       if (el.closest('defs,clipPath,mask,symbol,pattern,marker')) return;
       if (typeof el.getTotalLength !== 'function') return;
-      const cs = getComputedStyle(el);
-      if (cs.display === 'none' || cs.visibility === 'hidden') return;
+      const cs = style(el);
+      if (cs.visibility !== 'visible') return;
+      for (let node: Element | null = el; node; node = node.parentElement) {
+        const s = style(node);
+        if (s.display === 'none' || +s.opacity === 0) return;
+      }
+      const fill = +cs.fillOpacity > 0 ? cssToHex(cs.fill) : null;
+      const stroke = +cs.strokeOpacity > 0 && parseFloat(cs.strokeWidth) > 0 ? cssToHex(cs.stroke) : null;
+      if (!fill && !stroke) return;
       const m = el.getCTM();
       if (!m) return;
       const map = (p: DOMPoint | SVGPoint): Pt => ({ x: m.a * p.x + m.c * p.y + m.e, y: m.b * p.x + m.d * p.y + m.f });
@@ -50,6 +76,7 @@ export function importSvg(d: Design, text: string, asArtwork: boolean): EmbObjec
       // sub-paths: sample the stretch of the full path that each prefix adds
       let ranges: { from: number; to: number; closed: boolean }[] = [];
       const total = el.getTotalLength();
+      if (!total) return;
       const tag = el.tagName.toLowerCase();
       if (tag === 'path') {
         const dAttr = el.getAttribute('d') ?? '';
@@ -80,9 +107,8 @@ export function importSvg(d: Design, text: string, asArtwork: boolean): EmbObjec
         if (pts.length >= 2) paths.push({ pts, closed: r.closed });
       }
       if (!paths.length) return;
-      const fill = cs.fill && cs.fill !== 'none' ? cssToHex(cs.fill) : null;
-      const stroke = cs.stroke && cs.stroke !== 'none' ? cssToHex(cs.stroke) : null;
-      items.push({ paths, fill, stroke, strokeW: (parseFloat(cs.strokeWidth) || 1) * scale });
+      if (!stroke && !paths.some((p) => p.closed)) return;
+      items.push({ paths, fill, stroke, strokeW: parseFloat(cs.strokeWidth) * scale });
     });
   } finally {
     host.remove();
@@ -103,23 +129,23 @@ export function importSvg(d: Design, text: string, asArtwork: boolean): EmbObjec
   const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
   const conv = (p: { pts: Pt[]; closed: boolean }): Path => ({ closed: p.closed, nodes: toNodes(p.pts.map((q) => ({ x: (q.x - cx) * k, y: (q.y - cy) * k })), p.closed) });
   const out: EmbObject[] = [];
-  const group = d.nextGroup++;
   for (const it of items) {
     const paths = it.paths.map(conv).filter((p) => p.nodes.length >= 2);
     if (!paths.length) continue;
     const closed = paths.filter((p) => p.closed && p.nodes.length >= 3);
-    if (it.fill && closed.length) {
-      const o = makeObject(d, 'shape', closed, asArtwork ? 'none' : 'tatami', ensureColor(d, it.fill), 'SVG fill');
-      o.group = group;
-      out.push(o);
-    }
-    if (it.stroke || !it.fill || !closed.length) {
-      const wide = it.strokeW * k >= 1.5;
-      const o = makeObject(d, 'shape', paths, asArtwork ? 'none' : wide ? 'satinline' : 'run', ensureColor(d, it.stroke ?? it.fill ?? '#000000'), 'SVG outline');
-      if (wide) o.sp.width = Math.min(8, Math.max(1.5, it.strokeW * k));
-      o.group = group;
-      out.push(o);
-    }
+    const add = (parts: Path[], fill: string | null, stroke: string | null) => {
+      if (!parts.length || (!fill && !stroke)) return;
+      const ci = ensureColor(d, (fill ?? stroke)!);
+      out.push(makeStyledObject(d, parts, !!fill, fill && !asArtwork ? 'tatami' : 'none', ci,
+        stroke && !asArtwork ? 'auto' : 'none', Math.min(8, it.strokeW * k),
+        stroke && !asArtwork ? ensureColor(d, stroke) : ci, fill ? 'SVG fill' : 'SVG outline'));
+    };
+    if (it.fill) add(closed, it.fill, it.stroke);
+    if (it.stroke) add(it.fill ? paths.filter((p) => !p.closed) : paths, null, it.stroke);
+  }
+  if (out.length > 1) {
+    const group = d.nextGroup++;
+    for (const o of out) o.group = group;
   }
   d.objects.push(...out);
   return out;
@@ -151,22 +177,30 @@ export function exportSvg(d: Design, plan: Plan, withStitches: boolean): string 
     if (!o.visible || o.kind === 'manual') continue;
     const c = colorOf(d, o);
     const dd = o.paths.map(pathData).join('');
-    const filled = isFillType(o.sp.type) || (o.sp.type === 'none' && o.paths.some((p) => p.closed)) || o.kind === 'text';
-    out.push(filled ? `<path d="${dd}" fill="${c}" fill-rule="${o.kind === 'text' ? 'nonzero' : 'evenodd'}"/>` : `<path d="${dd}" fill="none" stroke="${c}" stroke-width="${['satinline', 'zigzag', 'applique'].includes(o.sp.type) ? o.sp.width : 0.4}" stroke-linejoin="round" stroke-linecap="round"/>`);
+    const filled = isFillType(o.sp.type) || (o.sp.type === 'none' && !o.stroke && o.paths.some((p) => p.closed));
+    const stroke = o.stroke ?? (filled ? null : o);
+    const width = stroke && ['satinline', 'zigzag', 'applique', 'estitch', 'stem'].includes(stroke.sp.type) ? stroke.sp.width : 0.4;
+    const outline = stroke ? ` stroke="${palette(d)[stroke.ci] ?? '#000000'}" stroke-width="${width}" stroke-linejoin="round" stroke-linecap="round"` : '';
+    out.push(`<path d="${dd}" fill="${filled ? c : 'none'}" fill-rule="${o.kind === 'text' ? 'nonzero' : 'evenodd'}"${outline}/>`);
   }
   out.push(`</g>`);
   if (withStitches) {
     out.push(`<g id="stitches" fill="none" stroke-width="0.2" stroke-linecap="round">`);
-    let ci = 0, cur: string[] = [];
+    const manual = new Set(d.objects.filter((o) => o.kind === 'manual').map((o) => o.id));
+    let ci = 0, cur: string[] = [], preview = false;
     const flush = () => {
-      if (cur.length > 1) out.push(`<polyline stroke="${plan.colors[ci] ?? '#000'}" points="${cur.join(' ')}"/>`);
+      if (cur.length > 1) out.push(`<polyline${preview ? ' data-mbro-preview="true"' : ''} stroke="${plan.colors[ci] ?? '#000'}" points="${cur.join(' ')}"/>`);
       cur = [];
     };
     for (let i = 0; i < plan.x.length; i++) {
-      if (plan.c[i] === ST) cur.push(`${plan.x[i].toFixed(2)},${plan.y[i].toFixed(2)}`);
-      else {
+      if (plan.c[i] === ST) {
+        const nextPreview = !manual.has(plan.o[i]);
+        if (nextPreview !== preview) flush();
+        preview = nextPreview;
+        cur.push(`${plan.x[i].toFixed(2)},${plan.y[i].toFixed(2)}`);
+      } else {
         flush();
-        if (plan.c[i] === 3) ci++;
+        if (plan.c[i] === COLOR) ci++;
       }
     }
     flush();

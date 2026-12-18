@@ -28,7 +28,6 @@ describe('vectorizer', () => {
     const blue = r.layers.find((l) => l.color.endsWith('C8'))!;
     const a2 = Math.abs(polyArea(flattenPath(blue.shapes[0].paths[0])));
     expect(Math.abs(a2 - 59 * 79 * 0.25) / (59 * 79 * 0.25)).toBeLessThan(0.03);
-    console.log('nodes', r.nodeCount, 'shapes', r.shapeCount, red.shapes[0].paths.map((p) => p.nodes.length), blue.shapes[0].paths[0].nodes.length);
   });
   it('black and white mode and stacked layering work', () => {
     const bw = vectorize(synth(), { ...VECTORIZE_DEFAULTS, mode: 'bw', threshold: 200, background: 'none' });

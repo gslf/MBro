@@ -13,11 +13,12 @@ JEF is the stitch format read by Janome and Elna embroidery machines.
 | Option | Meaning |
 | --- | --- |
 | File name | Keep it short and plain (letters and digits); some machines truncate or hide other names |
+| Export selected objects only | Available when objects are selected. Exports the visible selection in sewing order and updates the thread list and hoop checks |
 | Rotate 90° for the hoop | Janome / Elna machines never turn a design to suit the hoop. This turns the stitches in the file; it is switched on automatically when the hoop is rotated in Design settings or when the design only fits turned |
 | Centre design in hoop | Recommended. The machine places the design centre at the hoop centre |
 | Write trim commands | Trims are written as short runs of zero-length jumps, which machines with an automatic thread cutter interpret as "cut" |
 | Jumps per trim | How many zero-length jumps form one trim (default 3) |
-| Also save the editable project | Downloads the `.mbro` next to the stitch file. A JEF cannot be edited like the project, so keep the `.mbro` as the master |
+| Also save the full project | Downloads the complete `.mbro` alongside the stitch file, including objects outside the selection |
 
 The dialog lists the thread sequence exactly as written to the file, matched
 to the Janome thread chart. The machine shows these colours; you can of
@@ -26,8 +27,9 @@ course thread any brand in the same order.
 ## Hoops
 
 A JEF file stores one of five hoop codes. MBro uses the code of the design's
-hoop when it is one of them, otherwise the smallest standard hoop that
-contains the design:
+hoop when it is one of them and the stitches fit. Otherwise MBro chooses
+the smallest standard hoop that covers the exported positions, including
+any offset from the centre.
 
 | Code | Sewing field |
 | --- | --- |
@@ -38,8 +40,8 @@ contains the design:
 | 4 | 200 × 200 mm |
 
 Larger hoops in the list (for example 170 × 200, 240 × 200, 230 × 300,
-200 × 360) can be chosen as a working area, but the file is then tagged with
-the nearest standard code. Whether your machine accepts a design larger than
+200 × 360) can be chosen as a working area. If the stitches extend beyond
+all five fields, MBro warns you and uses code 4. Whether your machine accepts a design larger than
 200 × 200 mm from a plain JEF file depends on the model; check its manual.
 
 ## Limits applied on export

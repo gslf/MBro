@@ -148,8 +148,11 @@ export function photoStitchDialog(app: App, view: View, img: HTMLImageElement, n
 
   const run = (delay = 160) => {
     clearTimeout(timer);
+    result = null;
+    dialog.enablePrimary(false);
     stats.textContent = 'Stitching…';
     timer = window.setTimeout(() => {
+      if (!canvas.isConnected) return;
       const t0 = performance.now();
       try {
         result = photoStitch(raw(), p, fabric, app.design.settings.trimDist);
@@ -161,6 +164,7 @@ export function photoStitchDialog(app: App, view: View, img: HTMLImageElement, n
       const r = result;
       const s = app.design.settings;
       const used = r.layers.filter((l) => !omitted.has(l.color));
+      dialog.enablePrimary(used.length > 0);
       const st = used.reduce((a, l) => a + l.stitches, 0);
       const secs = (st / s.spm) * 60 + Math.max(0, used.length - 1) * s.colorChangeSec + r.trims * s.trimSec;
       stats.textContent = `${st.toLocaleString('en-US')} stitches · ${used.length} thread${used.length === 1 ? '' : 's'} · ${r.trims} trim${r.trims === 1 ? '' : 's'} · ${r.widthMm.toFixed(0)} × ${r.heightMm.toFixed(0)} mm · about ${fmtTime(secs)} · computed in ${(performance.now() - t0).toFixed(0)} ms`;
@@ -379,7 +383,7 @@ export function photoStitchDialog(app: App, view: View, img: HTMLImageElement, n
   const body = h('div', { class: 'trace' }, controls, h('div', { class: 'trace-right' }, modeBar, h('div', { class: 'trace-view' }, canvas), h('div', { class: 'trace-foot' }, stats, warn, layerBox, hint)));
   build();
   setHint();
-  openDialog(
+  const dialog = openDialog(
     'Photo stitch',
     body,
     [
@@ -413,5 +417,5 @@ export function photoStitchDialog(app: App, view: View, img: HTMLImageElement, n
     ],
     'wide',
   );
-  setTimeout(() => run(0), 60);
+  run(60);
 }

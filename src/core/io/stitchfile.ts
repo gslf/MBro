@@ -107,11 +107,8 @@ function jefHoopCode(width: number, height: number, hoop?: { w: number; h: numbe
     const m = JEF_HOOPS.find((h) => h.w === hoop.w && h.h === hoop.h);
     if (m && width <= m.w * 10 && height <= m.h * 10) return m.code;
   }
-  if (width < 500 && height < 500) return 1;
-  if (width < 1260 && height < 1100) return 3;
-  if (width < 1400 && height < 2000) return 2;
-  if (width < 2000 && height < 2000) return 4;
-  return 0;
+  const fits = JEF_HOOPS.filter((h) => width <= h.w * 10 && height <= h.h * 10);
+  return fits.sort((a, b) => a.w * a.h - b.w * b.h)[0]?.code ?? 4;
 }
 
 /** Janome thread index for each colour block; consecutive blocks never share an index. */
@@ -219,10 +216,9 @@ export function writeJef(plan: Plan, options: Partial<JefOptions> = {}): Uint8Ar
   w.u8(0);
   w.i32(n);
   w.i32(stitchBytes.length / 2);
-  const width = r.maxX - r.minX, height = r.maxY - r.minY;
-  w.i32(jefHoopCode(width, height, opt.hoop));
   // extents from the hoop centre: left, top, right, bottom (file Y points up)
   const left = Math.max(0, -r.minX), right = Math.max(0, r.maxX), top = Math.max(0, -r.minY), bottom = Math.max(0, r.maxY);
+  w.i32(jefHoopCode(2 * Math.max(left, right), 2 * Math.max(top, bottom), opt.hoop));
   w.i32(left);
   w.i32(top);
   w.i32(right);

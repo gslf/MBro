@@ -37,6 +37,10 @@ design data leaves your computer.
 Other scripts: `npm run build` (static bundle in `dist/`, can be opened from
 any static web server), `npm test`, `npm run typecheck`.
 
+With the development server running, open
+<http://localhost:5183/tests/svg.html> to check SVG import and re-import
+using your browser's geometry engine. A successful run displays **PASS**.
+
 ## What it does
 
 | Area | Features |
@@ -55,7 +59,7 @@ any static web server), `npm test`, `npm run typecheck`.
 | Sequence | Resequence list, sequence by colour, travel optimisation, stitch player |
 | Views | Realistic thread preview, needle points, connectors, function symbols, density map, backdrop image |
 | Threads | Janome 78-colour chart matching, colourways |
-| Files | Project `.mbro`, import SVG / images / JEF / SEW / JPX / PES / PEC / DST / EXP / XXX, export JEF / DST / EXP / SVG / PNG, printable production worksheet |
+| Files | Project `.mbro`, import SVG / images / JEF / SEW / JPX / PES / PEC / DST / EXP / XXX, export the whole design or selection to JEF / DST / EXP, SVG and PNG previews, printable production worksheet |
 
 See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) for the full manual,
 [docs/VECTORIZER.md](docs/VECTORIZER.md) for every auto-digitizing parameter

@@ -137,7 +137,8 @@ export interface EmbObject {
   name: string;
   /** shape: any outline/fill. column: paths[0]/paths[1] are the two rails. */
   kind: 'shape' | 'column' | 'text' | 'manual';
-  paths: Path[];
+  /** Manual paths can retain the machine's explicit travel between runs. */
+  paths: (Path & { travelBefore?: 'jump' | 'trim' })[];
   /** Index into the active colourway palette. */
   ci: number;
   sp: StitchParams;

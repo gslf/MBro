@@ -3,7 +3,6 @@
 
 import {
   BBox,
-  BoolOp,
   ExPoly,
   Mat,
   PNode,
@@ -481,68 +480,83 @@ function nearestDist(p: Pt, o: EmbObject): number {
 // Conversions
 // ---------------------------------------------------------------------------
 
-/** Converts generated stitches of objects into editable manual-stitch objects. */
-export function toManualStitches(d: Design, objs: EmbObject[], plan: Plan): EmbObject[] {
-  const out: EmbObject[] = [];
-  for (const o of objs) {
-    const paths: Path[] = [];
-    let cur: PNode[] = [];
-    for (let i = 0; i < plan.x.length; i++) {
-      if (plan.o[i] !== o.id) continue;
-      if (plan.c[i] === ST) cur.push({ x: plan.x[i], y: plan.y[i] });
-      else if (cur.length) {
-        if (cur.length > 1) paths.push({ closed: false, nodes: cur });
-        cur = [];
-      }
-    }
-    if (cur.length > 1) paths.push({ closed: false, nodes: cur });
-    if (!paths.length) continue;
-    const m = clone(o);
-    m.id = d.nextId++;
-    m.kind = 'manual';
-    delete m.text;
-    m.paths = paths;
-    m.sp = { ...defaultParams('manual'), tieIn: false, tieOff: false, closestJoin: false };
-    m.name = o.name + ' (stitches)';
-    d.objects.splice(d.objects.indexOf(o), 1, m);
-    out.push(m);
+/** Both imported files and frozen stitch plans have absolute needle positions. */
+function manualBlocks(f: StitchFile, from: number, to: number, color: number) {
+  const blocks: { paths: EmbObject['paths']; color: number; stop: boolean }[] = [];
+  let paths: EmbObject['paths'] = [];
+  let nodes: PNode[] = [];
+  let travelBefore: 'jump' | 'trim' | undefined;
+  const flushPath = () => {
+    if (nodes.length) paths.push({ closed: false, nodes, travelBefore });
+    nodes = [];
+  };
+  const flushBlock = (stop: boolean) => {
+    flushPath();
+    if (paths.length) blocks.push({ paths, color, stop });
+    paths = [];
+    travelBefore = undefined;
+  };
+  for (let i = from; i < to; i++) {
+    const c = f.c[i];
+    if (c === ST) nodes.push({ x: f.x[i], y: f.y[i] });
+    else if (c === JUMP || c === TRIM) {
+      const wasTrimmed = !nodes.length && travelBefore === 'trim';
+      flushPath();
+      if (paths.length) travelBefore = c === TRIM || wasTrimmed ? 'trim' : 'jump';
+    } else if (c === COLOR || c === STOP) {
+      flushBlock(c === STOP);
+      if (c === COLOR) color++;
+    } else if (c === END) break;
   }
+  flushBlock(false);
+  return blocks;
+}
+
+/** Freeze the selection in sewing order, retaining thread changes and appliqué stops. */
+export function toManualStitches(d: Design, objs: EmbObject[], plan: Plan): EmbObject[] {
+  const selected = new Set(objs.map((o) => o.id));
+  const ranges = new Map<number, { from: number; to: number; color: number }>();
+  let color = 0;
+  for (let i = 0; i < plan.c.length; i++) {
+    const id = plan.o[i];
+    if (selected.has(id)) {
+      const range = ranges.get(id);
+      if (range) range.to = i + 1;
+      else ranges.set(id, { from: i, to: i + 1, color });
+    }
+    if (plan.c[i] === COLOR) color++;
+  }
+  const out: EmbObject[] = [];
+  d.objects = d.objects.flatMap((o) => {
+    const range = ranges.get(o.id);
+    if (!range) return [o];
+    const blocks = manualBlocks(plan, range.from, range.to, range.color);
+    if (!blocks.length) return [o];
+    const group = o.group || (blocks.length > 1 ? d.nextGroup++ : 0);
+    return blocks.map((block, i) => {
+      const ci = o.stroke && plan.colors[block.color] !== colorOf(d, o) ? o.stroke.ci : o.ci;
+      const m = makeObject(d, 'manual', block.paths, 'manual', ci, o.name + ' (stitches)');
+      m.sp.tieIn = m.sp.tieOff = m.sp.closestJoin = false;
+      m.group = group;
+      m.locked = o.locked;
+      m.stopAfter = block.stop || (i === blocks.length - 1 && o.stopAfter);
+      if (i === blocks.length - 1) m.trimAfter = o.trimAfter;
+      out.push(m);
+      return m;
+    });
+  });
   return out;
 }
 
 /** Imports a decoded machine file as manual-stitch objects (one per colour block). */
 export function importStitchFile(d: Design, f: StitchFile, name: string): EmbObject[] {
-  const out: EmbObject[] = [];
-  let block = 0;
-  let paths: Path[] = [];
-  let cur: PNode[] = [];
-  const flushPath = () => {
-    if (cur.length > 1) paths.push({ closed: false, nodes: cur });
-    cur = [];
-  };
-  const flushObj = (stop = false) => {
-    flushPath();
-    if (paths.length) {
-      const ci = ensureColor(d, f.colors[block] ?? '#000000');
-      const o = makeObject(d, 'manual', paths, 'manual', ci, `${name} · colour ${block + 1}`);
-      o.sp.tieIn = o.sp.tieOff = false;
-      o.sp.closestJoin = false;
-      if (stop) o.stopAfter = true;
-      out.push(o);
-    }
-    paths = [];
-  };
-  for (let i = 0; i < f.c.length; i++) {
-    const c = f.c[i];
-    if (c === ST) cur.push({ x: f.x[i], y: f.y[i] });
-    else if (c === JUMP || c === TRIM) flushPath();
-    else if (c === COLOR) {
-      flushObj();
-      block++;
-    } else if (c === STOP) flushObj(true);
-    else if (c === END) break;
-  }
-  flushObj();
+  const out = manualBlocks(f, 0, f.c.length, 0).map(({ paths, color, stop }) => {
+    const ci = ensureColor(d, f.colors[color] ?? '#000000');
+    const o = makeObject(d, 'manual', paths, 'manual', ci, `${name} · colour ${color + 1}`);
+    o.sp.tieIn = o.sp.tieOff = o.sp.closestJoin = false;
+    if (stop) o.stopAfter = true;
+    return o;
+  });
   if (out.length > 1) {
     const g = d.nextGroup++;
     for (const o of out) o.group = g;

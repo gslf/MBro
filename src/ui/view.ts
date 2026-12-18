@@ -513,7 +513,7 @@ export class View {
   /** Renders the design to an off-screen canvas (PNG export, worksheet, thumbnails). */
   renderImage(pxPerMm: number, opts: { hoop: boolean; background: boolean } = { hoop: false, background: true }): HTMLCanvasElement {
     const app = this.app, d = app.design;
-    const s = app.plan.stats;
+    const s = app.currentPlan().stats;
     const hoop = hoopSize(d);
     const b = opts.hoop || s.stitches === 0 ? { x0: -hoop.w / 2, y0: -hoop.h / 2, x1: hoop.w / 2, y1: hoop.h / 2 } : { x0: s.x0 - 3, y0: s.y0 - 3, x1: s.x1 + 3, y1: s.y1 + 3 };
     const c = document.createElement('canvas');
