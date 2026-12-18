@@ -1,0 +1,2 @@
+// MBro mark: an "M" sewn in one thread, with the five needle holes showing.
+export const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#e0437c"/><path d="M8 23V10l8 9 8-9v13" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/><g fill="#e0437c"><circle cx="8" cy="23" r="1.05"/><circle cx="8" cy="10" r="1.05"/><circle cx="16" cy="19" r="1.05"/><circle cx="24" cy="10" r="1.05"/><circle cx="24" cy="23" r="1.05"/></g></svg>`;
