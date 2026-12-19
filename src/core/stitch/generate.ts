@@ -29,6 +29,10 @@ import {
 } from '../geom';
 import { EmbObject, StitchParams, isFillType } from '../model';
 import { motifById } from './motifs';
+import { Router } from './route';
+
+/** A travel run longer than this (mm) costs more than a trim. */
+const MAX_TRAVEL = 150;
 
 export interface Block {
   pts: Pt[];
@@ -48,6 +52,8 @@ class Builder {
   cur: Pt[] = [];
   pos: Pt | null;
   underlay = false;
+  /** Where the needle should preferably end up (the entry of the next object). */
+  exitHint: Pt | null = null;
   constructor(start: Pt | null) {
     this.pos = start;
   }
@@ -116,19 +122,51 @@ class Builder {
       return;
     }
     // prefer travelling along the edge (hidden by the row ends), then straight
-    // through the shape, and only jump when neither is possible
+    // through the shape, then around the holes; only jump when the two points
+    // are not connected through the shape at all
     const walk = walkBoundary(a, p, rings);
-    if (walk && polyLength(walk) < d * 4 + 15) {
-      const rs = resample(walk, len);
+    const walkLen = walk ? polyLength(walk) : Infinity;
+    const straight = segmentInside(a, p, rings);
+    const run = (path: Poly) => {
+      const rs = resampleKeepCorners(path, len);
       for (let i = 1; i < rs.length; i++) this.to(rs[i]);
-      return;
-    }
-    if (segmentInside(a, p, rings)) {
-      this.runTo(p, len);
-      return;
+    };
+    if (this.underlay) {
+      // underlay is covered completely: the shortest inside path wins
+      if (straight) return this.runTo(p, len);
+      const route = this.router(rings).path(a, p);
+      const routeLen = route ? polyLength(route) : Infinity;
+      if (Math.min(routeLen, walkLen) <= MAX_TRAVEL) return run(routeLen <= walkLen ? route! : walk!);
+    } else {
+      if (walk && walkLen < d * 4 + 15) return run(walk);
+      if (straight) return this.runTo(p, len);
+      // around the holes, over ground that is still to be stitched when that is not much longer
+      const router = this.router(rings);
+      const direct = router.path(a, p);
+      const directLen = direct ? polyLength(direct) : Infinity;
+      const hidden = directLen <= MAX_TRAVEL ? router.path(a, p, true) : null;
+      if (hidden && polyLength(hidden) <= Math.min(MAX_TRAVEL, directLen * 1.5 + 5)) return run(hidden);
+      if (directLen <= MAX_TRAVEL) return run(direct!);
+      if (walkLen <= MAX_TRAVEL) return run(walk!);
     }
     this.cut();
     this.to(p);
+  }
+  private routers = new Map<Poly[], Router>();
+  private stitched: number[] = [];
+  private stitchedDone = new Map<Router, number>();
+  /** Remembers a cover stitch, so that later travel runs can avoid stitched ground. */
+  covered(a: Pt, b: Pt) {
+    this.stitched.push(a.x, a.y, b.x, b.y);
+  }
+  /** Lazily built path finder of a shape; one per ring set. */
+  router(rings: Poly[]): Router {
+    let r = this.routers.get(rings);
+    if (!r) this.routers.set(rings, (r = new Router(rings)));
+    const s = this.stitched;
+    for (let k = this.stitchedDone.get(r) ?? 0; k < s.length; k += 4) r.cover(s[k], s[k + 1], s[k + 2], s[k + 3]);
+    this.stitchedDone.set(r, s.length);
+    return r;
   }
   finish(): Block[] {
     this.cut();
@@ -248,75 +286,238 @@ function scanRows(rings: Poly[], spacing: number, sp?: StitchParams, phase = 0.5
 }
 
 /**
- * Orders row segments into continuous sections (boustrophedon), calling
- * `emit` for each segment and `travel` whenever it has to move to a segment
- * that is not adjacent to the current one.
+ * Travel inside an object is hidden under its own stitches, the connector to
+ * the next object is not (and becomes a trim when it is long): finishing near
+ * the next object is worth more than the same distance inside.
+ */
+const END_WEIGHT = 2.5;
+
+/** Distance matrix (row-major) between the given points, or null to use straight distances. */
+type Metric = (pts: Pt[]) => Float64Array | null;
+
+/** A run of rows that can be stitched back and forth without leaving the shape. */
+interface Section {
+  segs: Seg[];
+  /** The four corners: first row left / right, last row left / right. */
+  corners: Pt[];
+  /** Entry and exit corner of the four ways to stitch it: bit 0 = start at the last row, bit 1 = start at the right end. */
+  entry: number[];
+  exit: number[];
+}
+
+/** Splits the rows into sections: chains of segments with exactly one neighbour above and below. */
+function buildSections(rows: Seg[][]): Section[] {
+  const up = new Map<Seg, Seg[]>(), down = new Map<Seg, Seg[]>();
+  for (const row of rows) for (const s of row) {
+    up.set(s, []);
+    down.set(s, []);
+  }
+  for (let r = 0; r + 1 < rows.length; r++) {
+    for (const s of rows[r]) {
+      for (const t of rows[r + 1]) {
+        if (t.a >= s.b || t.b <= s.a) continue;
+        up.get(s)!.push(t);
+        down.get(t)!.push(s);
+      }
+    }
+  }
+  const single = (s: Seg): Seg | null => {
+    const u = up.get(s)!;
+    return u.length === 1 && down.get(u[0])!.length === 1 ? u[0] : null;
+  };
+  const out: Section[] = [];
+  for (const row of rows) {
+    for (const s of row) {
+      const d = down.get(s)!;
+      if (d.length === 1 && single(d[0]) === s) continue; // continues a section from below
+      const segs: Seg[] = [];
+      for (let c: Seg | null = s; c; c = single(c)) segs.push(c);
+      const f = segs[0], l = segs[segs.length - 1];
+      const flip = segs.length % 2 === 1;
+      const entry: number[] = [], exit: number[] = [];
+      const corners: Pt[] = [{ x: f.a, y: f.y }, { x: f.b, y: f.y }, { x: l.a, y: l.y }, { x: l.b, y: l.y }];
+      for (let v = 0; v < 4; v++) {
+        const top = (v & 1) === 1, right = (v & 2) === 2;
+        entry.push((top ? 2 : 0) + (right ? 1 : 0));
+        // the needle alternates sides, so the exit side follows from the row count
+        const exitRight = flip ? !right : right;
+        exit.push((top ? 0 : 2) + (exitRight ? 1 : 0));
+      }
+      out.push({ segs, corners, entry, exit });
+    }
+  }
+  return out;
+}
+
+/**
+ * Chooses the order of the sections and the way each one is stitched so that
+ * the travel between them is as short as possible (open travelling-salesman
+ * tour: nearest neighbour, then or-opt / 2-opt moves, the four directions per
+ * section solved exactly for every candidate order).
+ */
+function planSections(secs: Section[], start: Pt | null, end: Pt | null, metric?: Metric): { sec: Section; v: number }[] {
+  const n = secs.length;
+  if (!n) return [];
+  // points: four corners per section, then the start and the end
+  const pts: Pt[] = [];
+  for (const s of secs) pts.push(...s.corners);
+  const S = start ? pts.push(start) - 1 : -1;
+  const E = end ? pts.push(end) - 1 : -1;
+  const N = pts.length;
+  let m: Float64Array | null = (metric && n > 1 && metric(pts)) || null;
+  if (!m && N <= 1600) {
+    m = new Float64Array(N * N);
+    for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) m[i * N + j] = Math.hypot(pts[i].x - pts[j].x, pts[i].y - pts[j].y);
+  }
+  const d: (i: number, j: number) => number = m ? (i, j) => m![i * N + j] : (i, j) => Math.hypot(pts[i].x - pts[j].x, pts[i].y - pts[j].y);
+  const en = (i: number, v: number) => 4 * i + secs[i].entry[v];
+  const ex = (i: number, v: number) => 4 * i + secs[i].exit[v];
+  const dp = new Float64Array(4), nx = new Float64Array(4);
+  const cost = (order: number[]): number => {
+    for (let v = 0; v < 4; v++) dp[v] = S >= 0 ? d(S, en(order[0], v)) : 0;
+    for (let i = 1; i < order.length; i++) {
+      const p = order[i - 1], c = order[i];
+      for (let w = 0; w < 4; w++) {
+        const target = en(c, w);
+        let best = Infinity;
+        for (let v = 0; v < 4; v++) {
+          const t = dp[v] + d(ex(p, v), target);
+          if (t < best) best = t;
+        }
+        nx[w] = best;
+      }
+      dp.set(nx);
+    }
+    const l = order[order.length - 1];
+    let best = Infinity;
+    for (let v = 0; v < 4; v++) best = Math.min(best, dp[v] + (E >= 0 ? END_WEIGHT * d(ex(l, v), E) : 0));
+    return best;
+  };
+  // nearest neighbour start
+  let order: number[] = [];
+  const left = new Set<number>(secs.map((_, i) => i));
+  let pos = S;
+  while (left.size) {
+    let bi = -1, bd = Infinity, bv = 0;
+    for (const i of left) {
+      for (let v = 0; v < 4; v++) {
+        const t = pos >= 0 ? d(pos, en(i, v)) : -secs[i].segs.length; // no start: begin with the largest section
+        if (t < bd) {
+          bd = t;
+          bi = i;
+          bv = v;
+        }
+      }
+    }
+    order.push(bi);
+    left.delete(bi);
+    pos = ex(bi, bv);
+  }
+  if (n > 2) {
+    let best = cost(order);
+    let budget = Math.floor(4e6 / (n * 16));
+    let improved = true;
+    while (improved && budget > 0) {
+      improved = false;
+      // or-opt: move a chain of 1..3 sections elsewhere, optionally reversed
+      for (let len = 1; len <= 3 && budget > 0; len++) {
+        for (let i = 0; i + len <= n && budget > 0; i++) {
+          const chain = order.slice(i, i + len);
+          const rest = [...order.slice(0, i), ...order.slice(i + len)];
+          for (let j = 0; j <= rest.length && budget > 0; j++) {
+            if (j === i) continue;
+            for (const ch of len > 1 ? [chain, chain.slice().reverse()] : [chain]) {
+              const cand = [...rest.slice(0, j), ...ch, ...rest.slice(j)];
+              budget--;
+              const c = cost(cand);
+              if (c < best - 1e-6) {
+                best = c;
+                order = cand;
+                improved = true;
+              }
+            }
+            if (improved) break;
+          }
+          if (improved) break;
+        }
+        if (improved) break;
+      }
+      if (improved) continue;
+      // 2-opt: reverse a stretch of the tour
+      for (let i = 0; i < n - 1 && budget > 0 && !improved; i++) {
+        for (let j = i + 1; j < n && budget > 0; j++) {
+          const cand = [...order.slice(0, i), ...order.slice(i, j + 1).reverse(), ...order.slice(j + 1)];
+          budget--;
+          const c = cost(cand);
+          if (c < best - 1e-6) {
+            best = c;
+            order = cand;
+            improved = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+  // exact directions for the final order (dynamic programme with back-tracking)
+  const back: number[][] = [];
+  const cur = [0, 0, 0, 0].map((_, v) => (S >= 0 ? d(S, en(order[0], v)) : 0));
+  for (let i = 1; i < n; i++) {
+    const p = order[i - 1], c = order[i];
+    const nextCost = [0, 0, 0, 0], from = [0, 0, 0, 0];
+    for (let w = 0; w < 4; w++) {
+      let lo = Infinity;
+      for (let v = 0; v < 4; v++) {
+        const t = cur[v] + d(ex(p, v), en(c, w));
+        if (t < lo) {
+          lo = t;
+          from[w] = v;
+        }
+      }
+      nextCost[w] = lo;
+    }
+    back.push(from);
+    for (let w = 0; w < 4; w++) cur[w] = nextCost[w];
+  }
+  let v = 0, lo = Infinity;
+  for (let w = 0; w < 4; w++) {
+    const t = cur[w] + (E >= 0 ? END_WEIGHT * d(ex(order[n - 1], w), E) : 0);
+    if (t < lo) {
+      lo = t;
+      v = w;
+    }
+  }
+  const vs = new Array<number>(n);
+  for (let i = n - 1; i >= 0; i--) {
+    vs[i] = v;
+    if (i > 0) v = back[i - 1][v];
+  }
+  return order.map((o, i) => ({ sec: secs[o], v: vs[i] }));
+}
+
+/**
+ * Stitches the row segments section by section (boustrophedon inside a
+ * section), calling `emit` for each segment and `travel` to reach the next
+ * section. `end` is where the needle should preferably finish.
  */
 function sequenceRows(
   rows: Seg[][],
   start: Pt | null,
   emit: (s: Seg, fromLeft: boolean, sectionStart: boolean) => Pt,
   travel: (p: Pt) => void,
+  end: Pt | null = null,
+  metric?: Metric,
 ) {
-  let remaining = 0;
-  for (const r of rows) remaining += r.length;
   let pos = start;
-  let cur: Seg | null = null;
-  let dir = 1;
-  let sectionStart = true;
-  const pick = (r: number, ref: Seg, px: number): Seg | null => {
-    const row = rows[r];
-    if (!row) return null;
-    let best: Seg | null = null, bd = Infinity;
-    for (const s of row) {
-      if (s.used || s.a >= ref.b || s.b <= ref.a) continue;
-      const d = Math.min(Math.abs(s.a - px), Math.abs(s.b - px));
-      if (d < bd) {
-        bd = d;
-        best = s;
-      }
+  for (const { sec, v } of planSections(buildSections(rows), start, end, metric)) {
+    const segs = v & 1 ? sec.segs.slice().reverse() : sec.segs;
+    if (pos) travel(sec.corners[sec.entry[v]]);
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      const fromLeft: boolean = i === 0 ? (v & 2) === 0 : Math.abs(pos!.x - s.a) <= Math.abs(pos!.x - s.b);
+      pos = emit(s, fromLeft, i === 0);
+      s.used = true;
     }
-    return best;
-  };
-  while (remaining > 0) {
-    if (!cur) {
-      let best: Seg | null = null, bd = Infinity;
-      for (const row of rows) {
-        for (const s of row) {
-          if (s.used) continue;
-          if (!pos) {
-            best = s;
-            bd = 0;
-            break;
-          }
-          const d = Math.min(Math.hypot(s.a - pos.x, s.y - pos.y), Math.hypot(s.b - pos.x, s.y - pos.y));
-          if (d < bd) {
-            bd = d;
-            best = s;
-          }
-        }
-        if (best && !pos) break;
-      }
-      cur = best!;
-      const up = pick(cur.row + 1, cur, cur.a), down = pick(cur.row - 1, cur, cur.a);
-      dir = up ? 1 : down ? -1 : 1;
-      if (pos) {
-        const left = Math.abs(pos.x - cur.a) <= Math.abs(pos.x - cur.b);
-        travel({ x: left ? cur.a : cur.b, y: cur.y });
-      }
-      sectionStart = true;
-    }
-    const fromLeft: boolean = pos ? Math.abs(pos.x - cur.a) <= Math.abs(pos.x - cur.b) : true;
-    pos = emit(cur, fromLeft, sectionStart);
-    sectionStart = false;
-    cur.used = true;
-    remaining--;
-    let next = pick(cur.row + dir, cur, pos.x);
-    if (!next) {
-      next = pick(cur.row - dir, cur, pos.x);
-      if (next) dir = -dir;
-    }
-    cur = next;
   }
 }
 
@@ -355,6 +556,10 @@ interface RowOpts {
   feather: number;
   underlay: boolean;
   phase?: number;
+  /** Shape that travel runs may use; defaults to the rings being filled. */
+  travelRings?: Poly[];
+  /** Row segments shorter than this are left out (mm). */
+  minSeg?: number;
 }
 
 /** Row based fill of one polygon (with holes). */
@@ -363,6 +568,8 @@ function rowFill(b: Builder, rings: Poly[], sp: StitchParams, o: RowOpts, rnd: (
   const rot = rotateRings(rings, -a);
   const rowSpacing = o.mode === 'satin' ? o.spacing / 2 : o.spacing;
   const rows = scanRows(rot, rowSpacing, o.underlay ? undefined : sp, o.phase ?? 0.5);
+  if (o.minSeg) for (let r = 0; r < rows.length; r++) rows[r] = rows[r].filter((s) => s.b - s.a >= o.minSeg!);
+  const travelRings = o.travelRings ?? rings;
   const un = (x: number, y: number): Pt => rotatePt({ x, y }, a);
   const start = b.pos && b.cur.length ? rotatePt(b.pos, -a) : b.pos ? rotatePt(b.pos, -a) : null;
   const jitter = o.underlay ? 0 : sp.randomness;
@@ -383,6 +590,7 @@ function rowFill(b: Builder, rings: Poly[], sp: StitchParams, o: RowOpts, rnd: (
     const [x0, x1] = ends(s);
     const from = fromLeft ? x0 : x1, to = fromLeft ? x1 : x0;
     const dirn = to >= from ? 1 : -1;
+    if (!o.underlay) b.covered(un(s.a, s.y), un(s.b, s.y));
     if (o.mode === 'satin') {
       if (sectionStart) b.to(un(from, s.y));
       const w = Math.abs(to - from);
@@ -412,7 +620,14 @@ function rowFill(b: Builder, rings: Poly[], sp: StitchParams, o: RowOpts, rnd: (
     }
     return { x: to, y: s.y };
   };
-  sequenceRows(rows, start, emit, (p) => b.travel(un(p.x, p.y), rings, Math.max(1.5, o.len)));
+  // plan with real walking distances while that stays cheap; a missing connection costs a trim
+  const metric: Metric = (pts) => {
+    const router = b.router(travelRings);
+    return router.cells * pts.length <= 2e7 ? router.distances(pts.map((p) => un(p.x, p.y)), 60) : null;
+  };
+  // the cover stitches are what the object ends with: finish them near the next object
+  const end = !o.underlay && b.exitHint ? rotatePt(b.exitHint, -a) : null;
+  sequenceRows(rows, start, emit, (p) => b.travel(un(p.x, p.y), travelRings, Math.max(1.5, o.len)), end, metric);
 }
 
 // ---------------------------------------------------------------------------
@@ -691,24 +906,63 @@ function genOutlinePath(b: Builder, plIn: Poly, closed: boolean, sp: StitchParam
 // ---------------------------------------------------------------------------
 // Fill stitch types
 // ---------------------------------------------------------------------------
-function fillUnderlay(b: Builder, ex: ExPoly, sp: StitchParams, rnd: () => number) {
+function fillUnderlay(b: Builder, ex: ExPoly, sp: StitchParams, rnd: () => number, rings: Poly[] = exRings(ex)) {
   const ul = sp.underlay;
   if (ul === 'none' || ul === 'center') return;
   const inner = offsetRings(exRings(ex), -Math.max(0.1, sp.underlayInset));
   if (!inner.length) return;
-  const rings = exRings(ex);
   b.setUnderlay(true);
+  // Narrow shapes break up into many islands when inset. The slivers anchor
+  // nothing and only cost travel, so they are left out.
+  const minArea = Math.max(0.6, sp.underlayLen * 0.3);
   const all: Poly[] = [];
-  for (const e of inner) all.push(...exRings(e));
+  for (const e of inner) if (Math.abs(polyArea(e.outer)) >= minArea) all.push(e.outer, ...e.holes.filter((h) => h.length >= 3));
+  if (!all.length) {
+    b.setUnderlay(false);
+    return;
+  }
   if (ul.startsWith('edge')) {
-    for (const r of all) runRing(b, r, sp.underlayLen, rings, sp.underlayLen);
+    // one continuous run: always continue with the ring that is nearest along
+    // the inside of the shape, walking there under the stitches to come
+    const todo = all.slice();
+    while (todo.length) {
+      let bi = 0;
+      const pos = b.pos;
+      if (pos && b.cur.length && todo.length > 1) {
+        const near = todo.map((r, i) => ({ i, n: nearestOnPoly(pos, r, true) })).sort((p, q) => p.n.d - q.n.d).slice(0, 3);
+        bi = near[0].i;
+        if (near[1] && near[1].n.d < near[0].n.d * 3 + 4) {
+          const router = b.router(rings);
+          let bd = Infinity;
+          for (const c of near) {
+            const path = segmentInside(pos, c.n.pt, rings) ? [pos, c.n.pt] : router.path(pos, c.n.pt);
+            const d = path ? polyLength(path) : c.n.d + 1000;
+            if (d < bd) {
+              bd = d;
+              bi = c.i;
+            }
+          }
+        }
+      } else if (pos && todo.length > 1) {
+        let bd = Infinity;
+        todo.forEach((r, i) => {
+          const d = nearestOnPoly(pos, r, true).d;
+          if (d < bd) {
+            bd = d;
+            bi = i;
+          }
+        });
+      }
+      runRing(b, todo.splice(bi, 1)[0], sp.underlayLen, rings, sp.underlayLen);
+    }
   }
   const satinTop = sp.type === 'satin' || sp.type === 'zigzagfill';
+  const base = { len: sp.underlayLen, pull: 0, feather: 0, underlay: true, travelRings: rings, minSeg: 0.8 };
   if (ul.endsWith('tatami')) {
-    rowFill(b, all, sp, { spacing: sp.underlaySpacing, len: sp.underlayLen, angle: sp.angle + (satinTop ? 0 : 90), mode: 'tatami', pull: 0, feather: 0, underlay: true }, rnd);
+    rowFill(b, all, sp, { ...base, spacing: sp.underlaySpacing, angle: sp.angle + (satinTop ? 0 : 90), mode: 'tatami' }, rnd);
   } else if (ul.endsWith('zigzag')) {
-    rowFill(b, all, sp, { spacing: sp.underlaySpacing * 2, len: sp.underlayLen, angle: sp.angle, mode: 'satin', pull: 0, feather: 0, underlay: true }, rnd);
-    if (ul === 'double-zigzag') rowFill(b, all, sp, { spacing: sp.underlaySpacing * 2, len: sp.underlayLen, angle: sp.angle + 12, mode: 'satin', pull: 0, feather: 0, underlay: true, phase: 0.25 }, rnd);
+    rowFill(b, all, sp, { ...base, spacing: sp.underlaySpacing * 2, angle: sp.angle, mode: 'satin' }, rnd);
+    if (ul === 'double-zigzag') rowFill(b, all, sp, { ...base, spacing: sp.underlaySpacing * 2, angle: sp.angle + 12, mode: 'satin', phase: 0.25 }, rnd);
   }
   b.setUnderlay(false);
 }
@@ -957,12 +1211,12 @@ function genFillEx(b: Builder, ex: ExPoly, sp: StitchParams, rnd: () => number) 
   switch (sp.type) {
     case 'tatami':
     case 'trapunto':
-      fillUnderlay(b, ex, sp, rnd);
+      fillUnderlay(b, ex, sp, rnd, rings);
       rowFill(b, rings, sp, { spacing: Math.max(0.15, sp.spacing), len: sp.stitchLen, angle: sp.angle, mode: 'tatami', pull: sp.pullComp, feather: sp.feather, underlay: false }, rnd);
       break;
     case 'satin':
     case 'zigzagfill':
-      fillUnderlay(b, ex, sp, rnd);
+      fillUnderlay(b, ex, sp, rnd, rings);
       rowFill(b, rings, sp, { spacing: Math.max(0.15, sp.spacing), len: sp.stitchLen, angle: sp.angle, mode: 'satin', pull: sp.pullComp, feather: sp.feather, underlay: false }, rnd);
       break;
     case 'contour':
@@ -972,7 +1226,7 @@ function genFillEx(b: Builder, ex: ExPoly, sp: StitchParams, rnd: () => number) 
       genContour(b, ex, sp, true);
       break;
     case 'radial':
-      fillUnderlay(b, ex, { ...sp, underlay: sp.underlay.startsWith('edge') ? 'edge' : 'none' }, rnd);
+      fillUnderlay(b, ex, { ...sp, underlay: sp.underlay.startsWith('edge') ? 'edge' : 'none' }, rnd, rings);
       genRadial(b, ex, sp, rnd);
       break;
     case 'stipple':
@@ -1002,24 +1256,31 @@ export function objectRings(obj: EmbObject): Poly[] {
   return rings;
 }
 
-export function generateObject(obj: EmbObject, hint: Pt | null): Block[] {
-  const blocks = generateMain(obj, hint);
+/**
+ * Stitches of one object. `hint` is where the previous object ended and
+ * `exitHint` where the next one is: with closest join the object starts near
+ * the first and ends near the second.
+ */
+export function generateObject(obj: EmbObject, hint: Pt | null, exitHint: Pt | null = null): Block[] {
   const st = obj.stroke;
-  if (st && st.sp.type !== 'none' && obj.kind === 'shape') {
+  const stroked = !!st && st.sp.type !== 'none' && obj.kind === 'shape';
+  const blocks = generateMain(obj, hint, stroked ? null : exitHint);
+  if (st && stroked) {
     let pos = hint;
     for (const b of blocks) if (b.pts.length) pos = b.pts[b.pts.length - 1];
-    const sb = generateMain({ ...obj, sp: st.sp, stroke: undefined, id: obj.id + 500009 }, pos);
+    const sb = generateMain({ ...obj, sp: st.sp, stroke: undefined, id: obj.id + 500009 }, pos, exitHint);
     for (const b of sb) b.stroke = true;
     blocks.push(...sb);
   }
   return blocks;
 }
 
-function generateMain(obj: EmbObject, hint: Pt | null): Block[] {
+function generateMain(obj: EmbObject, hint: Pt | null, exitHint: Pt | null): Block[] {
   const sp = obj.sp;
   const rnd = prng(obj.id * 7919 + 13);
   const start = sp.closestJoin ? hint : null;
   const b = new Builder(start);
+  const exit = sp.closestJoin ? exitHint : null;
   if (sp.type === 'none') return [];
 
   if (obj.kind === 'manual' || sp.type === 'manual') {
@@ -1064,6 +1325,7 @@ function generateMain(obj: EmbObject, hint: Pt | null): Block[] {
       const ex = todo.splice(bi, 1)[0];
       b.cut();
       if (obj.kind === 'text') b.pos = pos ?? null;
+      b.exitHint = todo.length ? null : exit; // only the last region decides where the object ends
       genFillEx(b, ex, sp, rnd);
       pos = b.pos;
     }

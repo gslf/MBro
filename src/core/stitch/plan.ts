@@ -1,7 +1,7 @@
 // Stitch plan: the linear machine program (stitches, jumps, trims, colour
 // changes, stops) built from all objects of a design, plus statistics.
 
-import { Pt, dist, lerp } from '../geom';
+import { Pt, dist, lerp, nearestOnPoly } from '../geom';
 import { Design, EmbObject, colorOf, palette } from '../model';
 import { Block, generateObject } from './generate';
 
@@ -57,14 +57,15 @@ interface CacheEntry {
 /** Per-object stitch cache keyed by the object's geometry + parameters + entry hint. */
 export class StitchCache {
   private map = new Map<number, CacheEntry>();
-  get(obj: EmbObject, hint: Pt | null): Block[] {
-    const h = (obj.sp.closestJoin || obj.stroke?.sp.closestJoin) && hint ? `${hint.x},${hint.y}` : '';
+  get(obj: EmbObject, hint: Pt | null, exit: Pt | null = null): Block[] {
+    const join = obj.sp.closestJoin || obj.stroke?.sp.closestJoin;
+    const h = (join && hint ? `${hint.x},${hint.y}` : '') + (join && exit ? `>${exit.x},${exit.y}` : '');
     const key = h + '|' + JSON.stringify([obj.kind, obj.paths, obj.sp, obj.stroke?.sp]);
     const e = this.map.get(obj.id);
     if (e && e.key === key) return e.blocks;
     let blocks: Block[];
     try {
-      blocks = generateObject(obj, hint);
+      blocks = generateObject(obj, hint, exit);
     } catch (err) {
       console.error('Stitch generation failed for object', obj.id, err);
       blocks = [];
@@ -115,6 +116,31 @@ interface FlatBlock {
   lastOfObject: boolean;
 }
 
+/** Point of an object's outline nearest to `p` (rounded, so that it is a stable cache key). */
+function nearestOutlinePoint(o: EmbObject, p: Pt): Pt | null {
+  let best: Pt | null = null, bd = Infinity;
+  for (const pa of o.paths) {
+    if (!pa.nodes.length) continue;
+    const n = pa.nodes.length > 1 ? nearestOnPoly(p, pa.nodes, pa.closed) : { pt: pa.nodes[0], d: dist(p, pa.nodes[0]) };
+    if (n.d < bd) {
+      bd = n.d;
+      best = n.pt;
+    }
+  }
+  return best && { x: Math.round(best.x * 10) / 10, y: Math.round(best.y * 10) / 10 };
+}
+
+function roughCentre(o: EmbObject): Pt | null {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const pa of o.paths) for (const n of pa.nodes) {
+    if (n.x < x0) x0 = n.x;
+    if (n.y < y0) y0 = n.y;
+    if (n.x > x1) x1 = n.x;
+    if (n.y > y1) y1 = n.y;
+  }
+  return x0 <= x1 ? { x: (x0 + x1) / 2, y: (y0 + y1) / 2 } : null;
+}
+
 export function buildPlan(d: Design, cache: StitchCache, only?: Set<number>): Plan {
   const s = d.settings;
   const maxLen = Math.min(12.7, s.maxStitch);
@@ -122,11 +148,23 @@ export function buildPlan(d: Design, cache: StitchCache, only?: Set<number>): Pl
   const flat: FlatBlock[] = [];
   let hint: Pt | null = null;
   const ids = new Set<number>();
-  for (const obj of d.objects) {
+  const sewn = (o: EmbObject) => o.visible && !(o.sp.type === 'none' && !o.stroke) && (!only || only.has(o.id));
+  // last thread of an object and first thread of the next: the exit only matters when they match
+  const lastColor = (o: EmbObject) => (o.stroke && o.stroke.sp.type !== 'none' && o.kind === 'shape' ? palette(d)[o.stroke.ci] ?? '#000000' : colorOf(d, o));
+  const firstColor = (o: EmbObject) => (o.sp.type === 'none' && o.stroke ? palette(d)[o.stroke.ci] ?? '#000000' : colorOf(d, o));
+  for (let oi = 0; oi < d.objects.length; oi++) {
+    const obj = d.objects[oi];
     ids.add(obj.id);
-    if (!obj.visible || (obj.sp.type === 'none' && !obj.stroke)) continue;
-    if (only && !only.has(obj.id)) continue;
-    const blocks = cache.get(obj, hint);
+    if (!sewn(obj)) continue;
+    // where the next object of the same thread is, so that this one can end next to it
+    let exit: Pt | null = null;
+    let next: EmbObject | undefined;
+    for (let k = oi + 1; k < d.objects.length && !next; k++) if (sewn(d.objects[k])) next = d.objects[k];
+    if (next && firstColor(next) === lastColor(obj) && !obj.stopAfter) {
+      const c = roughCentre(obj);
+      if (c) exit = nearestOutlinePoint(next, c);
+    }
+    const blocks = cache.get(obj, hint, exit);
     const startIdx = flat.length;
     for (const b of blocks) {
       const manual = obj.kind === 'manual';

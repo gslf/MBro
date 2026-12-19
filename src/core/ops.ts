@@ -22,7 +22,6 @@ import {
   matRotate,
   matScale,
   matTranslate,
-  nearestOnPoly,
   offsetRings,
   polyArea,
   simplify,
@@ -31,7 +30,7 @@ import {
 } from './geom';
 import { Design, EmbObject, StitchType, clone, colorOf, defaultParams, ensureColor, isFillType, makeObject, applyFabric, palette, STITCH_LABELS } from './model';
 import { StitchFile } from './io/stitchfile';
-import { ST, JUMP, TRIM, COLOR, STOP, END, Plan } from './stitch/plan';
+import { ST, JUMP, TRIM, COLOR, STOP, END, Plan, StitchCache, buildPlan } from './stitch/plan';
 import { textPaths } from './text';
 import { TraceResult } from './vectorize/trace';
 import { nearestThread } from './threads';
@@ -418,62 +417,167 @@ export function sequenceByColor(d: Design) {
   d.objects = order.flatMap((ci) => d.objects.filter((o) => o.ci === ci));
 }
 
-const entryOf = (o: EmbObject): Pt => o.paths[0]?.nodes[0] ?? { x: 0, y: 0 };
+/** Up to `max` points spread along the outline of an object. */
+function outlineSample(o: EmbObject, max = 48): Pt[] {
+  const all: Pt[] = [];
+  for (const p of o.paths) {
+    if (o.kind === 'manual') all.push(...p.nodes);
+    else all.push(...flattenPath(p, 1));
+  }
+  if (all.length <= max) return all;
+  const out: Pt[] = [];
+  for (let k = 0; k < max; k++) out.push(all[Math.floor((k * all.length) / max)]);
+  return out;
+}
+
+/** Smallest distance between two point sets. */
+function setDist(a: Pt[], b: Pt[]): number {
+  let best = Infinity;
+  for (const p of a) {
+    for (const q of b) {
+      const d = (p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y);
+      if (d < best) best = d;
+    }
+  }
+  return best === Infinity ? 0 : Math.sqrt(best);
+}
+
+/**
+ * Shortest open tour through `n` stops (nearest neighbour, then 2-opt and
+ * or-opt until nothing improves). `first` / `last` are the costs of starting
+ * and ending at a stop (the fixed neighbours of the run), `d` the cost between
+ * two stops.
+ */
+function shortestTour(n: number, d: (i: number, j: number) => number, first: (i: number) => number, last: (i: number) => number): number[] {
+  const left = new Set<number>(Array.from({ length: n }, (_, i) => i));
+  let order: number[] = [];
+  let cur = -1;
+  while (left.size) {
+    let bi = -1, bd = Infinity;
+    for (const i of left) {
+      const c = cur < 0 ? first(i) : d(cur, i);
+      if (c < bd) {
+        bd = c;
+        bi = i;
+      }
+    }
+    order.push(bi);
+    left.delete(bi);
+    cur = bi;
+  }
+  if (n < 3) {
+    if (n === 2 && first(order[1]) + last(order[0]) < first(order[0]) + last(order[1])) order.reverse();
+    return order;
+  }
+  const total = (o: number[]) => {
+    let c = first(o[0]) + last(o[n - 1]);
+    for (let i = 1; i < n; i++) c += d(o[i - 1], o[i]);
+    return c;
+  };
+  let best = total(order);
+  let budget = Math.max(2000, Math.floor(4e7 / (n * n)));
+  let improved = true;
+  while (improved && budget-- > 0) {
+    improved = false;
+    // 2-opt: reverse a stretch
+    for (let i = 0; i < n - 1 && !improved; i++) {
+      for (let j = i + 1; j < n; j++) {
+        const before = (i ? d(order[i - 1], order[i]) : first(order[i])) + (j < n - 1 ? d(order[j], order[j + 1]) : last(order[j]));
+        const after = (i ? d(order[i - 1], order[j]) : first(order[j])) + (j < n - 1 ? d(order[i], order[j + 1]) : last(order[i]));
+        if (after < before - 1e-6) {
+          const cand = [...order.slice(0, i), ...order.slice(i, j + 1).reverse(), ...order.slice(j + 1)];
+          best = total(cand);
+          order = cand;
+          improved = true;
+          break;
+        }
+      }
+    }
+    if (improved) continue;
+    // or-opt: move a chain of 1..3 stops
+    for (let len = 1; len <= 3 && !improved; len++) {
+      for (let i = 0; i + len <= n && !improved; i++) {
+        const chain = order.slice(i, i + len);
+        const rest = [...order.slice(0, i), ...order.slice(i + len)];
+        for (let j = 0; j <= rest.length; j++) {
+          if (j === i) continue;
+          const cand = [...rest.slice(0, j), ...chain, ...rest.slice(j)];
+          const c = total(cand);
+          if (c < best - 1e-6) {
+            best = c;
+            order = cand;
+            improved = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+  return order;
+}
+
+/** Trims and total jump length of the design as it would be stitched now. */
+function sequenceScore(d: Design): [number, number] {
+  const plan = buildPlan(d, new StitchCache());
+  let jump = 0, px = 0, py = 0, has = false;
+  for (let i = 0; i < plan.c.length; i++) {
+    if (plan.c[i] === JUMP && has) jump += Math.hypot(plan.x[i] - px, plan.y[i] - py);
+    if (plan.c[i] === ST) {
+      px = plan.x[i];
+      py = plan.y[i];
+      has = true;
+    }
+  }
+  return [plan.stats.trims, jump];
+}
 
 /**
  * Branching / travel optimisation: within each run of same-coloured objects,
- * reorders them nearest-neighbour style to shorten connectors.
+ * reorders them so that the connectors between them are as short as possible.
+ * Distances are measured between the real outlines (the stitches start and
+ * end at the points nearest to the neighbours), and the result is checked
+ * against the real stitch plan: the sequence is only changed when that saves
+ * trims or jump length.
  */
 export function optimizeSequence(d: Design, objs: EmbObject[]) {
   const set = new Set(objs.length ? objs : d.objects);
+  for (const o of d.objects) if (set.has(o) && o.kind !== 'manual') o.sp.closestJoin = true;
+  const original = d.objects.slice();
+  const pts = new Map<EmbObject, Pt[]>();
+  const sample = (o: EmbObject) => {
+    let p = pts.get(o);
+    if (!p) pts.set(o, (p = outlineSample(o, d.objects.length > 200 ? 24 : 48)));
+    return p;
+  };
   const out: EmbObject[] = [];
   let i = 0;
-  let pos: Pt | null = null;
-  while (i < d.objects.length) {
-    const o = d.objects[i];
+  while (i < original.length) {
+    const o = original[i];
     if (!set.has(o)) {
       out.push(o);
-      pos = centre(o);
       i++;
       continue;
     }
     let j = i;
-    while (j < d.objects.length && set.has(d.objects[j]) && d.objects[j].ci === o.ci && isFillType(d.objects[j].sp.type) === isFillType(o.sp.type)) j++;
-    const run = d.objects.slice(i, j);
-    while (run.length) {
-      let bi = 0, bd = Infinity;
-      if (pos) {
-        run.forEach((r, k) => {
-          const dd = nearestDist(pos!, r);
-          if (dd < bd) {
-            bd = dd;
-            bi = k;
-          }
-        });
-      }
-      const pick = run.splice(bi, 1)[0];
-      pick.sp.closestJoin = true;
-      out.push(pick);
-      pos = centre(pick);
-    }
+    while (j < original.length && set.has(original[j]) && original[j].ci === o.ci && isFillType(original[j].sp.type) === isFillType(o.sp.type)) j++;
+    const run = original.slice(i, j);
+    // fixed neighbours of the run: only those sewn with the same thread matter
+    const prev = out.length && out[out.length - 1].ci === o.ci ? sample(out[out.length - 1]) : null;
+    const next = j < original.length && original[j].ci === o.ci ? sample(original[j]) : null;
+    const n = run.length;
+    const m = new Float64Array(n * n);
+    for (let a = 0; a < n; a++) for (let b = a + 1; b < n; b++) m[a * n + b] = m[b * n + a] = setDist(sample(run[a]), sample(run[b]));
+    const first = run.map((r) => (prev ? setDist(prev, sample(r)) : 0));
+    const last = run.map((r) => (next ? setDist(sample(r), next) : 0));
+    const order = shortestTour(n, (a, b) => m[a * n + b], (a) => first[a], (a) => last[a]);
+    for (const k of order) out.push(run[k]);
     i = j;
   }
+  // keep the new sequence only when the real stitch plan confirms the gain
+  const before = sequenceScore(d);
   d.objects = out;
-}
-
-function centre(o: EmbObject): Pt {
-  const b = objectBBox(o);
-  return bboxValid(b) ? { x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2 } : entryOf(o);
-}
-
-function nearestDist(p: Pt, o: EmbObject): number {
-  let best = Infinity;
-  for (const pa of o.paths) {
-    if (pa.nodes.length < 2) continue;
-    const n = nearestOnPoly(p, pa.nodes, pa.closed);
-    if (n.d < best) best = n.d;
-  }
-  return best === Infinity ? dist(p, entryOf(o)) : best;
+  const after = sequenceScore(d);
+  if (after[0] > before[0] || (after[0] === before[0] && after[1] >= before[1])) d.objects = original;
 }
 
 // ---------------------------------------------------------------------------

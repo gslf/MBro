@@ -205,6 +205,18 @@ stitches. Above *Trim connectors longer than* (Design settings, default
 keeps the connection sewn and splits it at the maximum stitch length.
 Imported manual runs retain explicit jumps and trims between paths.
 
+Inside an object MBro avoids trims on its own. The underlay is sewn as one
+continuous run, and the fill is planned section by section so that the needle
+walks from one part of the shape to the next around the holes, under stitches
+that are still to come. A trim inside an object only remains when its parts
+are not connected, or when the walk would be longer than about 150 mm. With
+*Closest join* an object starts where the previous one ended and finishes next
+to the following object of the same colour.
+
+**Optimise sequence** measures the distance between the real outlines of the
+objects and checks the result against the stitch plan: the sequence is only
+changed when that saves trims or jump length.
+
 ## 9b. Production tools
 
 The **Production** menu collects the checks and helpers used just before
