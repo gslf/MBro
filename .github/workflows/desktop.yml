@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os: [windows-latest, macos-15-intel, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -32,6 +32,11 @@ jobs:
       - run: npm test
       - run: npm run package
       - run: node scripts/verify-release.cjs
+      - name: Verify the universal Mac binary and app signature
+        if: runner.os == 'macOS'
+        run: |
+          lipo -verify_arch x86_64 arm64 release/mac-universal/MBro.app/Contents/MacOS/MBro
+          codesign --verify --deep --strict release/mac-universal/MBro.app
       - name: Test packaged editor with Chromium sandbox on Ubuntu
         if: runner.os == 'Linux'
         run: |
