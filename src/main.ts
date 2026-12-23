@@ -43,6 +43,7 @@ import {
   worksheet,
 } from './ui/dialogs';
 import { clear, download, h, pickFile } from './ui/dom';
+import { version } from '../package.json';
 import { Panels } from './ui/panels';
 import { exportSvg, importSvg } from './ui/svgio';
 import { LOGO_SVG } from './ui/logo';
@@ -180,8 +181,10 @@ const cmd = {
   async open() {
     openFiles(await pickFile('.mbro,.json,.jef,.dst,.exp,.pes,.pec,.sew,.jpx,.xxx,.svg,image/*', true));
   },
-  save() {
-    download(`${app.design.name || 'design'}.mbro`, JSON.stringify(app.design), 'application/json');
+  async save() {
+    const snapshot = JSON.stringify(app.design);
+    if (!await download(`${app.design.name || 'design'}.mbro`, snapshot, 'application/json')) return;
+    if (JSON.stringify(app.design) !== snapshot) return;
     app.dirty = false;
     app.emit('status');
   },
@@ -442,7 +445,8 @@ const menus: [string, Item[]][] = [
   ]],
   ['Help', [
     { label: 'Keyboard shortcuts', key: 'F1', run: helpDialog },
-    { label: 'About MBro', run: () => message('About MBro', 'MBro is an independent, browser-based embroidery digitizing studio. It creates Janome / Elna JEF files (plus DST and EXP) from shapes you digitize by hand, lettering, SVG artwork or auto-digitized bitmap images. Everything runs locally in your browser; nothing is uploaded.') },
+    ...(window.mbroDesktop ? [{ label: 'Check for updates…', run: () => window.mbroDesktop!.checkUpdates() }] : []),
+    { label: 'About MBro', run: () => message(`About MBro ${version}`, 'MBro is an independent embroidery digitizing studio. It creates Janome / Elna JEF files (plus DST and EXP) from shapes you digitize by hand, lettering, SVG artwork or auto-digitized bitmap images. Everything runs locally on your computer.') },
   ]],
 ];
 
@@ -855,7 +859,7 @@ window.addEventListener('paste', (e) => {
       }
     }
   } catch {
-    app.setStatus('Could not restore the browser autosave. Open a saved .mbro project.');
+    app.setStatus('Could not restore the autosave. Open a saved .mbro project.');
   }
   view.fitHoop();
   app.emit('view', 'panel');

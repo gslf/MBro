@@ -2,24 +2,26 @@
   "name": "mbro",
   "version": "0.1.0",
   "private": true,
-  "description": "MBro - browser-based embroidery digitizing studio with JEF export",
+  "description": "MBro embroidery digitizing studio with JEF, DST and EXP export",
+  "productName": "MBro",
+  "desktopName": "mbro.desktop",
+  "author": "Gioele SL Fierro",
+  "homepage": "https://github.com/gslf/MBro",
+  "main": "desktop/main.cjs",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "desktop": "npm run build && electron .",
+    "test:desktop": "npm run build && node tests/desktop.cjs",
+    "package": "npm run build && electron-builder --publish never",
     "preview": "vite preview",
-    "test": "vitest run",
+    "test": "vitest run && node --test tests/updates.cjs",
     "typecheck": "tsc --noEmit"
   },
   "license": "MIT",
   "repository": "github:gslf/MBro",
   "devDependencies": {
-    "@types/node": "^26.6.12",
-    "typescript": "^7.1.2",
-    "vite": "^8.4.4",
-    "vitest": "^5.1.2"
-  },
-  "dependencies": {
     "@fontsource/alfa-slab-one": "^5.3.1",
     "@fontsource/bebas-neue": "^5.3.1",
     "@fontsource/dancing-script": "^5.3.1",
@@ -27,7 +29,17 @@
     "@fontsource/pacifico": "^5.3.1",
     "@fontsource/playfair-display": "^5.3.1",
     "@fontsource/roboto": "^5.3.1",
+    "@types/node": "^26.6.12",
     "clipper-lib": "^6.4.2",
-    "opentype.js": "^2.0.2"
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0",
+    "js-yaml": "5.6.1",
+    "opentype.js": "^2.0.2",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "electron-updater": "6.8.11"
   }
 }

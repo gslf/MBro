@@ -30,13 +30,34 @@ export function clear(el: Element) {
   while (el.firstChild) el.removeChild(el.firstChild);
 }
 
-export function download(name: string, data: BlobPart, mime = 'application/octet-stream') {
-  const url = URL.createObjectURL(new Blob([data], { type: mime }));
+declare global {
+  interface Window {
+    mbroDesktop?: {
+      save(name: string, bytes: Uint8Array): Promise<boolean>;
+      checkUpdates(): Promise<void>;
+    };
+  }
+}
+
+export async function download(name: string, data: BlobPart, mime = 'application/octet-stream') {
+  const blob = new Blob([data], { type: mime });
+  if (window.mbroDesktop) {
+    try {
+      return await window.mbroDesktop.save(name, new Uint8Array(await blob.arrayBuffer()));
+    } catch (error) {
+      alert(`Could not save ${name}. ${(error as Error).message}`);
+      return false;
+    }
+  }
+  const url = URL.createObjectURL(blob);
   const a = h('a', { href: url, download: name });
   document.body.appendChild(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 2000);
+  // Space out machine files in batch exports before issuing the next download.
+  if (mime === 'application/octet-stream') await new Promise((resolve) => setTimeout(resolve, 350));
+  return true;
 }
 
 export function pickFile(accept: string, multiple = false): Promise<File[]> {

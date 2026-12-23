@@ -190,11 +190,14 @@ export function multiHoopDialog(app: App, view: View) {
       {
         label: 'Export JEF files',
         primary: true,
-        action: () => {
+        action: async () => {
           const parts = splitDesign(d, split, v.marks).filter((p) => p.plan.stats.stitches > 0);
           if (!parts.length) return false;
           const base = (d.name || 'DESIGN').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 6).toUpperCase() || 'DESIGN';
-          parts.forEach((p, i) => setTimeout(() => download(`${base}${i + 1}.jef`, writeJef(d.hoopRotated ? rotatePlan(p.plan) : p.plan, { center: false, hoop: d.hoop }) as BlobPart), i * 350));
+          for (const [i, part] of parts.entries()) {
+            const bytes = writeJef(d.hoopRotated ? rotatePlan(part.plan) : part.plan, { center: false, hoop: d.hoop });
+            if (!await download(`${base}${i + 1}.jef`, bytes as BlobPart)) return false;
+          }
           app.setStatus(`Exported ${parts.length} hooping files (${base}1.jef … ${base}${parts.length}.jef).`);
         },
       },

@@ -8,6 +8,7 @@ import { ST } from '../core/stitch/plan';
 import { FONTS, addFontFromBuffer, loadFont } from '../core/text';
 import { JANOME_THREADS, luminance, nearestThread } from '../core/threads';
 import { App } from './app';
+import { openDialog } from './dialogs';
 import { button, checkField, clear, colorField, fmtTime, h, numField, pickFile, section, selectField } from './dom';
 
 type FieldDef = (sp: StitchParams, set: (patch: Partial<StitchParams>) => void) => HTMLElement | null;
@@ -465,7 +466,17 @@ export class Panels {
           'div',
           { class: 'toolbar-row' },
           button('Duplicate', () => app.edit((dd) => { const c = dd.colorways[dd.colorway]; dd.colorways.push({ name: `Colourway ${dd.colorways.length + 1}`, colors: c.colors.slice(), fabric: c.fabric }); dd.colorway = dd.colorways.length - 1; }), 'sm'),
-          button('Rename', () => { const n = prompt('Colourway name', d.colorways[d.colorway].name); if (n) app.edit((dd) => (dd.colorways[dd.colorway].name = n)); }, 'sm'),
+          button('Rename', () => {
+            const input = h('input', { type: 'text', value: d.colorways[d.colorway].name });
+            openDialog('Rename colourway', input, [
+              { label: 'Cancel' },
+              { label: 'Rename', primary: true, action: () => {
+                if (!input.value.trim()) return false;
+                app.edit((dd) => (dd.colorways[dd.colorway].name = input.value.trim()));
+              } },
+            ], 'narrow');
+            input.select();
+          }, 'sm'),
           button('Delete', () => d.colorways.length > 1 && app.edit((dd) => { dd.colorways.splice(dd.colorway, 1); dd.colorway = 0; }), 'sm'),
         ),
         h('p', { class: 'hint' }, 'A colourway is an alternative set of thread colours (and fabric) for the same design.'),

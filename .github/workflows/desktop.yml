@@ -1,0 +1,90 @@
+name: Desktop CI and release
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, 'codex/**']
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: node scripts/verify-release.cjs version
+      - run: npm test
+      - run: npm run package
+      - run: node scripts/verify-release.cjs
+      - if: runner.os == 'Linux'
+        run: xvfb-run -a node tests/desktop.cjs --packaged
+      - if: runner.os != 'Linux'
+        run: node tests/desktop.cjs --packaged
+      - uses: actions/upload-artifact@v6
+        with:
+          name: MBro-${{ runner.os }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          path: |
+            release/*.exe
+            release/*.dmg
+            release/*.zip
+            release/*.AppImage
+            release/*.deb
+            release/*.blockmap
+            release/latest*.yml
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-latest
+    concurrency: mbro-stable-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: MBro-*
+          merge-multiple: true
+          path: release
+      - run: node scripts/verify-release.cjs all
+      - name: Publish only after all assets have been uploaded
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          previous=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')
+          if [[ -n "$previous" ]]; then
+            newest=$(printf '%s\n' "$previous" "$tag" | sort -V | tail -1)
+            [[ "$tag" == "$newest" ]] || { echo "A newer stable version exists"; exit 1; }
+          fi
+          (cd release && sha256sum MBro-* latest*.yml > SHA256SUMS.txt)
+          gh release create "$tag" release/* --verify-tag --draft --title "MBro $tag" \
+            --notes-file docs/RELEASE.md --generate-notes
+          gh release edit "$tag" --draft=false --latest

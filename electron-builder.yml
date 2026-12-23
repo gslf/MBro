@@ -1,0 +1,52 @@
+appId: io.github.gslf.mbro
+publish:
+  provider: github
+  owner: gslf
+  repo: MBro
+directories:
+  output: release
+icon: desktop/icon.png
+toolsets:
+  appimage: '1.0.3'
+artifactName: 'MBro-${version}-${os}-${arch}.${ext}'
+# All renderer dependencies are already bundled by Vite.
+npmRebuild: false
+files:
+  - dist/**/*
+  - desktop/main.cjs
+  - desktop/preload.cjs
+  - desktop/updates.cjs
+  - desktop/icon.png
+extraResources:
+  - from: LICENSE
+    to: licenses/MBro.txt
+  - from: node_modules
+    to: licenses
+    filter:
+      - '@fontsource/*/LICENSE'
+      - opentype.js/LICENSE
+      - clipper-lib/clipper.js
+win:
+  target: nsis
+nsis:
+  oneClick: true
+  perMachine: false
+  createStartMenuShortcut: true
+  createDesktopShortcut: true
+mac:
+  category: public.app-category.graphics-design
+  identity: '-'
+  hardenedRuntime: false
+  target:
+    - target: dmg
+      arch: universal
+    - target: zip
+      arch: universal
+linux:
+  category: Graphics
+  synopsis: Embroidery digitizing studio
+  syncDesktopName: true
+  maintainer: MBro <gslf@users.noreply.github.com>
+  target:
+    - AppImage
+    - deb

@@ -16,10 +16,13 @@ All measurements are in millimetres. The origin is the centre of the hoop.
 Navigation: mouse wheel zooms at the pointer, middle button or `Space`+drag
 pans, `0` fits the design, `/` fits the hoop, `1` shows actual size.
 
-The design is saved automatically in the browser and restored on the next
-visit. If the browser runs out of storage, MBro retries without the backdrop.
+MBro saves your design locally and restores it the next time you open the
+editor. Desktop and browser autosaves are separate. If local storage fills up,
+MBro retries without the backdrop.
 The status bar warns you when the backdrop was omitted or the save failed.
 Use **File ▸ Save project** to keep a complete `.mbro` file.
+On the desktop you choose the destination in a system dialog. In the web
+version the file goes to your browser's downloads.
 
 ## 2. A first design
 

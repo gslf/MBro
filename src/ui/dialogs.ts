@@ -447,14 +447,14 @@ export function exportDialog(app: App, view: View, initial: 'jef' | 'dst' | 'exp
       {
         label: 'Export',
         primary: true,
-        action: () => {
+        action: async () => {
           if (!plan.stats.stitches) return false;
           const file = (name.trim() || 'DESIGN') + '.' + format;
           const pl = rotate ? rotatePlan(plan) : plan;
           const bytes = format === 'jef' ? writeJef(pl, { trims, trimCount, center, hoop }) : format === 'dst' ? writeDst(pl, name, center) : writeExp(pl, center);
-          if (alsoProject) setTimeout(() => download(`${d.name || 'design'}.mbro`, JSON.stringify(d), 'application/json'), 400);
-          download(file, bytes as BlobPart);
+          if (!await download(file, bytes as BlobPart)) return false;
           app.setStatus(`Exported ${file} (${bytes.length.toLocaleString('en-US')} bytes).`);
+          if (alsoProject) await download(`${d.name || 'design'}.mbro`, JSON.stringify(d), 'application/json');
         },
       },
     ],
@@ -645,8 +645,7 @@ export function teamNamesDialog(app: App) {
             regenerateText(t);
             const plan = buildPlan(d, new StitchCache());
             const file = names[i].replace(/[^A-Za-z0-9_-]/g, '').slice(0, 8).toUpperCase() || `NAME${i + 1}`;
-            download(`${file}.jef`, writeJef(plan, { hoop: hoopSize(d) }) as BlobPart);
-            await new Promise((r) => setTimeout(r, 350));
+            if (!await download(`${file}.jef`, writeJef(plan, { hoop: hoopSize(d) }) as BlobPart)) return false;
           }
           app.setStatus(`Exported ${names.length} JEF files.`);
         }
@@ -679,11 +678,12 @@ table{border-collapse:collapse;margin-top:8px}td,th{border:1px solid #ccc;paddin
 <tr><th>Stabilizer</th><td>${esc(FABRICS.find((f) => f.id === d.settings.fabric)?.note ?? '')}</td></tr></table></div>
 <h3>Colour sequence</h3><table><tr><th>#</th><th></th><th>Thread</th><th>Code</th><th>Stitches</th><th>Length</th></tr>${rows}</table>
 ${d.notes ? `<h3>Notes</h3><p>${esc(d.notes).replace(/\n/g, '<br>')}</p>` : ''}
-<p><button onclick="print()">Print</button></p></body></html>`;
+<p><button>Print</button></p></body></html>`;
   const w = window.open('', '_blank');
   if (!w) return message('Worksheet', 'The browser blocked the worksheet window. Allow pop-ups for this page and try again.');
   w.document.write(html);
   w.document.close();
+  w.document.querySelector('button')!.addEventListener('click', () => w.print());
 }
 
 export function helpDialog() {

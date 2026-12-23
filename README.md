@@ -1,7 +1,8 @@
 # <img src="docs/logo.svg" alt="" width="30" height="30" align="top"> MBro – embroidery studio
 
-MBro is a browser-based embroidery digitizing application. You draw or trace
-shapes, assign stitch types, and export a **JEF** file for Janome / Elna
+MBro is an embroidery digitizing application for Windows, macOS, Linux and
+the web. You draw or trace shapes, assign stitch types, and export a **JEF**
+file for Janome / Elna
 embroidery machines (DST and EXP are also supported).
 
 It is an original, independent implementation. It covers the same kinds of
@@ -21,13 +22,38 @@ from, or compatible with the project files of any of them.
 
 ![Auto-digitize dialog tracing an image into colour regions](docs/screenshots/auto-digitize.jpg)
 
-## Quick start
+## Install MBro
+
+Look for the installer for your computer under **Assets** in
+[GitHub Releases](https://github.com/gslf/MBro/releases). Desktop builds
+include the editor, runtime and fonts. They work offline without Node.js.
+
+| Platform | File | Installation |
+| --- | --- | --- |
+| Windows x64 | `.exe` | Run the installer and open MBro from Start. |
+| Mac, Apple silicon or Intel | Universal `.dmg` | Open the disk image and drag MBro to Applications. |
+| Ubuntu / Debian x64 | `.deb` | Open the package with the software installer and choose Install. |
+| Other Linux x64 | `.AppImage` | Allow execution in the file properties, then double-click the file. |
+
+Development builds lack a verified publisher signature. Windows may show a
+warning and macOS may block the app. Check the release notes before installing.
+See [Installazione in italiano](docs/INSTALLAZIONE.md).
+
+To move an existing design from the browser, use **File ▸ Save project**
+and open the resulting `.mbro` in the desktop app. Autosaves are separate.
+
+Desktop builds check [GitHub Releases](https://github.com/gslf/MBro/releases)
+at startup and every six hours. **Help → Check for updates** checks immediately.
+Stable updates download automatically and install at normal exit on Windows
+and Linux. Debian may prompt for authorization. Ad hoc macOS builds offer
+the downloaded ZIP in Finder for manual replacement. Editing works offline.
+
+## Development
+
+Use Node.js 24 and npm. To start the web editor, run
 
 ```bash
-npm install
-```
-
-```bash
+npm ci
 npm run dev
 ```
 
@@ -40,6 +66,35 @@ any static web server), `npm test`, `npm run typecheck`.
 With the development server running, open
 <http://localhost:5183/tests/svg.html> to check SVG import and re-import
 using your browser's geometry engine. A successful run displays **PASS**.
+
+### Desktop builds
+
+- `npm run desktop` builds the web editor and launches Electron.
+- `npm run test:desktop` exercises the editor in an isolated profile with
+  simulated save dialogs. On headless Linux, append `-- --ozone-platform=headless --disable-gpu`.
+- `npm run package` builds installers for the host OS in `release/`.
+  Build the universal DMG on macOS. The first build downloads the runtime and
+  packaging tools. Local builds never publish.
+- `node tests/desktop.cjs --packaged` runs the desktop checks against the
+  packaged app archive after the build completes.
+
+### Releasing a stable version
+
+1. Use `npm version patch --no-git-tag-version` for fixes, or `minor` or
+   `major` for larger changes. Commit both package files. Update the
+   [release notes](docs/RELEASE.md) as needed.
+2. Merge the reviewed changes into main and check the
+   [desktop CI workflow](.github/workflows/desktop.yml) on all three platforms.
+3. Tag that commit with the exact version, e.g. `v0.1.0`, and push the tag.
+   The workflow rebuilds, tests the packaged editor and verifies every update
+   manifest and SHA-512 digest. It uploads assets to a draft before publishing
+   the complete release with SHA-256 checksums. Never replace a published tag.
+
+Manual workflow runs produce test artifacts only. The default Mac build
+uses ad hoc signing. For native Mac installation, configure Developer ID
+signing, hardened runtime and notarization, then set
+`extraMetadata.macDeveloperId` to true in the signed build. Windows builds
+currently have no publisher certificate.
 
 ## What it does
 
@@ -87,6 +142,7 @@ Being honest about the gaps compared with professional suites:
 ```
 src/core        geometry, stitch engine, file formats, vectorizer (no DOM)
 src/ui          canvas view, tools, panels, dialogs
+desktop         Electron window, local resources and native save dialog
 tests           vitest suites for the engine, file round-trips and vectorizer
 docs            user documentation
 ```
