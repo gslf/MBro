@@ -32,8 +32,13 @@ jobs:
       - run: npm test
       - run: npm run package
       - run: node scripts/verify-release.cjs
-      - if: runner.os == 'Linux'
-        run: xvfb-run -a node tests/desktop.cjs --packaged
+      - name: Test packaged editor with Chromium sandbox on Ubuntu
+        if: runner.os == 'Linux'
+        run: |
+          node_modules/.bin/install-electron
+          sudo chown root:root node_modules/electron/dist/chrome-sandbox
+          sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
+          xvfb-run -a node tests/desktop.cjs --packaged
       - if: runner.os != 'Linux'
         run: node tests/desktop.cjs --packaged
       - uses: actions/upload-artifact@v6
