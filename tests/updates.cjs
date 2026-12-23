@@ -33,6 +33,23 @@ function setup(t, { manualMac = false, response = 0 } = {}) {
   return { app, updater, feed, request, dialog, shell, ...createUpdates({ app, updater, dialog, shell, manualMac }) };
 }
 
+test('polls after startup and every six hours until normal quit', async t => {
+  const { app, start, updater } = setup(t);
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const poll = t.mock.method(updater, 'checkForUpdates', async () => ({ isUpdateAvailable: false }));
+  start();
+  assert.equal(poll.mock.callCount(), 0);
+  t.mock.timers.tick(10_000);
+  await Promise.resolve();
+  assert.equal(poll.mock.callCount(), 1);
+  t.mock.timers.tick(6 * 60 * 60 * 1000);
+  await Promise.resolve();
+  assert.equal(poll.mock.callCount(), 2);
+  app.emit('will-quit');
+  t.mock.timers.tick(6 * 60 * 60 * 1000);
+  assert.equal(poll.mock.callCount(), 2);
+});
+
 test('downloads a stable update once, then waits for normal quit', async t => {
   const { check, updater, app, dialog } = setup(t);
   await Promise.all([check(), check()]);
