@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>MBro layer editor checks</title>
+<pre id="result">Checking layers…</pre>
+<div id="dock"></div>
+<script type="module">
+  import { App } from '../src/ui/app.ts';
+  import { Panels } from '../src/ui/panels.ts';
+  import { importSvg } from '../src/ui/svgio.ts';
+  import { vectorizeDialog } from '../src/ui/dialogs.ts';
+  import { isLine } from '../src/core/model.ts';
+  const result = document.getElementById('result');
+  const check = (condition, message) => { if (!condition) throw new Error(message); };
+  const app = new App();
+  // This fixture must never replace a user's autosave.
+  app.flushAutosave = () => {};
+  // Schedule application renders on the same clock as the trace debounce in headless runs.
+  window.requestAnimationFrame = (fn) => setTimeout(() => fn(performance.now()), 16);
+  const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+  const field = (name) => [...document.querySelectorAll('.field')].find(l => l.firstChild.textContent === name)?.querySelector('select, input');
+  const change = async (label, value) => {
+    const input = field(label);
+    check(input, 'Missing ' + label);
+    input.value = value;
+    input.dispatchEvent(new Event('change'));
+    await frame();
+  };
+  const click = async (label) => {
+    const button = [...document.querySelectorAll('button')].find(b => b.textContent === label);
+    check(button, 'Missing ' + label);
+    button.click();
+    await frame();
+  };
+  try {
+    new Panels(app, document.getElementById('dock'));
+    app.edit(d => app.selectImported(importSvg(d, '<svg><rect width="60" height="40" fill="blue"/><line x2="90" y2="50" stroke="red"/></svg>', false)));
+    await frame();
+    check(app.sel.size === 1 && document.querySelectorAll('.seq-row').length === 2, 'Expected one selected layer');
+    const [first, second] = document.querySelectorAll('.seq-row');
+    first.dispatchEvent(new DragEvent('dragstart', { dataTransfer: new DataTransfer() }));
+    second.dispatchEvent(new DragEvent('drop', { clientY: second.getBoundingClientRect().bottom }));
+    await frame();
+    check(isLine(app.design.objects[0]), 'Could not drop after the last row');
+    app.undo();
+    await frame();
+    await click('Edit');
+    await change('Fill stitch', 'cross');
+    await change('Stroke stitch', 'zigzag');
+    await change('Width', '2.7');
+    document.querySelector('button[title^="Stroke colour 3 "]').click();
+    await frame();
+    const [shape, line] = app.design.objects;
+    check(shape.sp.type === 'cross' && shape.stroke.sp.width === 2.7 && shape.stroke.ci === 2 && shape.ci !== 2, 'Stroke or fill did not update');
+    await change('Fill stitch', 'none');
+    check(shape.stroke.sp.width === 2.7 && app.currentPlan().stats.stitches > 0, 'Removing fill lost border');
+    await change('Fill stitch', 'satin');
+    await click('↓ Later');
+    check(app.design.objects[0] === line, 'Reordering failed');
+    await click('Layers');
+    await click('Edit');
+    check(!field('Fill stitch') && !field('Stroke stitch'), 'Line incorrectly offers a fill or a second border');
+    await change('Line stitch', 'satinline');
+    await change('Width', '3.2');
+    check(line.sp.width === 3.2 && !line.stroke && shape.stroke.sp.width === 2.7, 'Line width did not update independently');
+    await click('Reshape');
+    check(app.tool === 'reshape', 'Reshape unavailable');
+    app.undo();
+    await frame();
+    check(app.design.objects[0].sp.width !== 3.2, 'Undo failed');
+    const canvas = document.createElement('canvas');
+    canvas.width = 200;
+    canvas.height = 120;
+    const c = canvas.getContext('2d');
+    c.fillRect(10, 10, 50, 50);
+    c.fillRect(20, 85, 145, 3);
+    const img = new Image();
+    img.src = canvas.toDataURL();
+    await img.decode();
+    vectorizeDialog(app, { fitDesign() {} }, img, img.src);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    check(document.querySelector('.trace-stats').textContent.includes('1 shape · 1 line'), 'Incorrect bitmap preview');
+    await change('Shape outline', 'zigzag');
+    await click('Create objects');
+    check(app.design.objects.length === 4 && isLine(app.design.objects[3]) && app.design.objects[2].stroke.sp.type === 'zigzag', 'Bitmap layers not created');
+    check(document.querySelectorAll('.seq-row').length === 4 && app.sel.size === 1, 'Bitmap import did not show layers');
+    result.textContent = 'PASS';
+  } catch (error) {
+    result.textContent = 'FAIL — ' + error.message;
+    throw error;
+  }
+</script>
+</html>

@@ -178,6 +178,13 @@ export class App {
     return this.design.objects.filter((o) => this.sel.has(o.id));
   }
 
+  selectImported(objects: EmbObject[]) {
+    this.setTool('select');
+    this.select(objects.length ? [objects[0].id] : []);
+    this.emit('layers');
+    this.setStatus(`Imported ${objects.length} layers. Drag to reorder, or choose Edit to change stitches and geometry.`);
+  }
+
   select(ids: number[], add = false) {
     if (!add) this.sel.clear();
     for (const id of ids) this.sel.add(id);

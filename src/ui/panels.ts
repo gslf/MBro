@@ -1,12 +1,13 @@
 // Right-hand dockers: object properties, sequence, colours and design information.
 
 import { bboxValid, matAround, matRotate, matScale, matTranslate } from '../core/geom';
-import { EmbObject, FILL_TYPES, OUTLINE_TYPES, STITCH_LABELS, StitchParams, StitchType, StrokeChoice, strokeParams, colorOf, defaultParams, ensureColor, hoopSize, isFillType, palette, applyFabric } from '../core/model';
-import { moveInSequence, optimizeSequence, regenerateText, selectionBBox, sequenceByColor, transformObjects, cleanPalette } from '../core/ops';
+import { Design, EmbObject, FILL_TYPES, OUTLINE_TYPES, STITCH_LABELS, StitchParams, StitchType, StrokeChoice, strokeParams, defaultParams, ensureColor, hoopSize, hasFill, fillRule, isFillType, isLine, isOutlineType, isRun, strokeWidth, palette, applyFabric } from '../core/model';
+import { objectBBox, moveInSequence, optimizeSequence, regenerateText, selectionBBox, sequenceByColor, transformObjects, cleanPalette } from '../core/ops';
 import { MOTIFS } from '../core/stitch/motifs';
 import { ST } from '../core/stitch/plan';
 import { FONTS, addFontFromBuffer, loadFont } from '../core/text';
 import { JANOME_THREADS, luminance, nearestThread } from '../core/threads';
+import { pathData } from './svgio';
 import { App } from './app';
 import { openDialog } from './dialogs';
 import { button, checkField, clear, colorField, fmtTime, h, numField, pickFile, section, selectField } from './dom';
@@ -22,7 +23,8 @@ const F: Record<string, FieldDef> = {
   stitchLen: (sp, set) => numField('Stitch length', sp.stitchLen, (v) => set({ stitchLen: v }), { min: 0.4, max: 12, step: 0.1, unit: 'mm', title: 'Distance between needle penetrations along a run or a fill row.' }),
   spacing: (sp, set) => numField(isFillType(sp.type) || sp.type === 'column' || sp.type === 'satinline' ? 'Spacing (density)' : 'Spacing', sp.spacing, (v) => set({ spacing: v }), { min: 0.15, max: 20, step: 0.05, unit: 'mm', title: 'Distance between stitch rows. Smaller = denser. 0.40 mm is a normal fill.' }),
   angle: (sp, set) => numField('Stitch angle', sp.angle, (v) => set({ angle: ((v % 180) + 180) % 180 }), { min: -360, max: 360, step: 5, unit: '°', title: 'Direction of the stitch rows. Also adjustable with the Reshape tool.' }),
-  width: (sp, set) => numField('Width', sp.width, (v) => set({ width: v }), { min: 0.5, max: 12, step: 0.1, unit: 'mm' }),
+  width: (sp, set) => numField('Width', strokeWidth(sp), (v) => set(isRun(sp.type) ? { width: v, parallel: true } : { width: v }),
+    { min: isRun(sp.type) ? 0.4 : 0.2, max: 12, step: 0.1, unit: 'mm', title: isRun(sp.type) ? 'Wider runs use parallel tracks at approximately 0.4 mm spacing.' : undefined }),
   repeats: (sp, set) => numField(sp.type === 'run' ? 'Passes' : 'Repeats', sp.repeats, (v) => set({ repeats: Math.round(v) }), { min: 1, max: 9, step: sp.type === 'run' ? 1 : 2, title: 'Run: number of passes over the line. Triple/sculpture run: stitches per segment (odd).' }),
   pattern: (sp, set) => selectField('Needle pattern', sp.pattern, [['standard', 'Standard offset'], ['brick', 'Brick'], ['diagonal', 'Diagonal'], ['chevron', 'Chevron'], ['wave', 'Wave'], ['diamond', 'Diamond'], ['ripple', 'Ripple'], ['random', 'Random']], (v) => set({ pattern: v }), 'How needle penetrations line up between rows (split pattern).'),
   offsetFrac: (sp, set) => (sp.pattern === 'standard' ? numField('Row offset', sp.offsetFrac, (v) => set({ offsetFrac: v }), { min: 0, max: 0.95, step: 0.05, title: 'Fraction of the stitch length each row is shifted by.' }) : null),
@@ -39,17 +41,17 @@ const F: Record<string, FieldDef> = {
   shortening: (sp, set) => checkField('Stitch shortening on curves', sp.shortening, (v) => set({ shortening: v }), 'Shortens every other stitch on the inside of tight curves to avoid thread build-up.'),
   randomness: (sp, set) => numField('Hand-stitch effect', sp.randomness, (v) => set({ randomness: v }), { min: 0, max: 3, step: 0.1, unit: 'mm', title: 'Random displacement of needle points for a hand-made look.' }),
   motif: (sp, set) => selectField('Motif', sp.motif, MOTIFS.map((m) => [m.id, m.name] as [string, string]), (v) => set({ motif: v })),
-  motifSize: (sp, set) => numField(sp.type === 'cross' ? 'Cross size' : 'Motif size', sp.motifSize, (v) => set({ motifSize: v }), { min: 1, max: 40, step: 0.5, unit: 'mm' }),
+  motifSize: (sp, set) => numField(sp.type === 'cross' ? 'Cross size' : sp.type === 'motifrun' ? 'Motif width' : 'Motif size', sp.motifSize, (v) => set({ motifSize: v }), { min: 1, max: 40, step: 0.5, unit: 'mm' }),
   inset: (sp, set) => numField('Shape offset', sp.inset, (v) => set({ inset: v }), { min: -5, max: 5, step: 0.1, unit: 'mm', title: 'Grows (+) or shrinks (−) the shape before stitching.' }),
 };
 
 const TYPE_FIELDS: Record<StitchType, string[]> = {
   none: [],
   manual: [],
-  run: ['stitchLen', 'repeats', 'randomness'],
-  triple: ['stitchLen', 'repeats', 'randomness'],
-  sculpture: ['stitchLen', 'repeats', 'randomness'],
-  backstitch: ['stitchLen', 'randomness'],
+  run: ['width', 'stitchLen', 'repeats', 'randomness'],
+  triple: ['width', 'stitchLen', 'repeats', 'randomness'],
+  sculpture: ['width', 'stitchLen', 'repeats', 'randomness'],
+  backstitch: ['width', 'stitchLen', 'randomness'],
   stem: ['stitchLen', 'width'],
   zigzag: ['width', 'spacing'],
   estitch: ['width', 'spacing'],
@@ -73,14 +75,36 @@ const typeOptions = (o: EmbObject) => {
   const item = (t: StitchType): [StitchType, string] => [t, STITCH_LABELS[t]];
   if (o.kind === 'column') return [item('column'), item('none')];
   if (o.kind === 'manual') return [item('manual')];
-  const closed = o.paths.some((p) => p.closed);
-  const groups: { group: string; items: [StitchType, string][] }[] = [];
-  if (closed || o.kind === 'text') groups.push({ group: 'Fills', items: FILL_TYPES.map(item) });
-  if (o.kind !== 'text') groups.push({ group: 'Outlines', items: OUTLINE_TYPES.map(item) });
-  else groups.push({ group: 'Outlines', items: (['run', 'triple', 'satinline'] as StitchType[]).map(item) });
-  groups.push({ group: 'Other', items: [item('none')] });
-  return groups;
+  return [
+    { group: 'Fills', items: FILL_TYPES.map(item) },
+    { group: 'Outlines', items: [item('run'), item('triple'), item('satinline')] },
+    { group: 'Other', items: [item('none')] },
+  ];
 };
+
+function layerPreview(d: Design, o: EmbObject) {
+  const colors = palette(d);
+  if (o.kind !== 'shape') return h('i', { style: { background: colors[o.ci] } });
+  const box = objectBBox(o);
+  if (!bboxValid(box)) return null;
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  const path = document.createElementNS(ns, 'path');
+  const size = Math.max(box.x1 - box.x0, box.y1 - box.y0, 0.1) * 1.28;
+  svg.setAttribute('viewBox', `${(box.x0 + box.x1 - size) / 2} ${(box.y0 + box.y1 - size) / 2} ${size} ${size}`);
+  const stroke = o.stroke ?? (isLine(o) ? o : null);
+  path.setAttribute('d', o.paths.map(pathData).join(''));
+  path.setAttribute('fill', hasFill(o) ? colors[o.ci] : 'none');
+  path.setAttribute('fill-rule', fillRule(o));
+  if (stroke) {
+    path.setAttribute('stroke', colors[stroke.ci]);
+    path.setAttribute('stroke-width', String(Math.max(size / 18, Math.min(size / 6, strokeWidth(stroke.sp)))));
+    path.setAttribute('stroke-linecap', 'round');
+    path.setAttribute('stroke-linejoin', 'round');
+  }
+  svg.append(path);
+  return svg;
+}
 
 export class Panels {
   private tab = 'props';
@@ -94,14 +118,17 @@ export class Panels {
     this.body = h('div', { class: 'dock-body' });
     root.append(this.tabs, this.body);
     app.on((what) => {
-      if (what.has('design') || what.has('sel') || what.has('plan') || what.has('props') || what.has('panel')) this.render();
+      if (what.has('layers')) this.show('seq');
+      else if (what.has('design') || what.has('sel') || what.has('plan') || what.has('props') || what.has('panel')) this.render();
     });
     this.render();
   }
 
   show(tab: string) {
     this.tab = tab;
+    this.body.scrollTop = 0;
     this.render();
+    if (tab === 'seq') this.body.querySelector('.seq-row.sel')?.scrollIntoView({ block: 'nearest' });
   }
 
   render() {
@@ -109,7 +136,7 @@ export class Panels {
     const active = document.activeElement as HTMLElement | null;
     const keep = active && this.body.contains(active) && (active.tagName === 'TEXTAREA' || (active.tagName === 'INPUT' && (active as HTMLInputElement).type === 'text'));
     clear(this.tabs);
-    for (const [id, label] of [['props', 'Properties'], ['seq', 'Sequence'], ['colors', 'Threads'], ['info', 'Design info']] as const) {
+    for (const [id, label] of [['props', 'Properties'], ['seq', 'Layers'], ['colors', 'Threads'], ['info', 'Design info']] as const) {
       this.tabs.appendChild(h('button', { class: 'tab' + (this.tab === id ? ' active' : ''), onclick: () => this.show(id) }, label));
     }
     if (keep) return;
@@ -148,89 +175,91 @@ export class Panels {
     const o = sel[0];
     const sp = o.sp;
     const setAll = (patch: Partial<StitchParams>) => app.edit(() => sel.forEach((x) => Object.assign(x.sp, patch)));
-
-    body.append(
-      section(
-        sel.length > 1 ? `${sel.length} objects` : 'Object',
-        sel.length === 1
-          ? (() => {
-              const input = h('input', { type: 'text', value: o.name });
-              input.addEventListener('change', () => app.edit(() => (o.name = input.value)));
-              input.addEventListener('keydown', (e) => e.stopPropagation());
-              return h('label', { class: 'field' }, h('span', null, 'Name'), h('div', { class: 'input' }, input));
-            })()
-          : null,
-        selectField('Stitch type', sp.type, typeOptions(o) as any, (v: StitchType) =>
-          app.edit(() =>
-            sel.forEach((x) => {
-              if (x.kind === 'manual') return;
-              const keep = x.sp;
-              x.sp = defaultParams(v);
-              applyFabric(d, x.sp);
-              x.sp.angle = keep.angle;
-              if (isFillType(v) === isFillType(keep.type)) {
-                x.sp.spacing = isFillType(v) && ['tatami', 'satin'].includes(v) && ['tatami', 'satin'].includes(keep.type) ? keep.spacing : x.sp.spacing;
-                x.sp.pullComp = x.sp.pullComp > 0 ? keep.pullComp || x.sp.pullComp : 0;
-              }
-              if (x.kind === 'text' && (v === 'satin' || v === 'tatami')) x.sp.underlay = 'edge';
-            }),
-          ),
-        ),
-        h(
-          'div',
-          { class: 'chips' },
-          palette(d).map((c, i) =>
-            h('button', {
-              class: 'chip' + (sel.every((x) => x.ci === i) ? ' active' : ''),
-              style: { background: c },
-              title: `Colour ${i + 1}: ${nearestThread(c).name} (${nearestThread(c).code})`,
-              onclick: () => {
-                app.curColor = i;
-                app.edit(() => sel.forEach((x) => (x.ci = i)));
-              },
-            }),
-          ),
-        ),
-      ),
-    );
-
-    if (o.kind === 'text' && o.text && sel.length === 1) body.append(this.textSection(o));
-
-    const fields = TYPE_FIELDS[sp.type] ?? [];
-    if (fields.length) {
-      const els = fields.map((f) => F[f](sp, setAll)).filter(Boolean) as HTMLElement[];
-      body.append(section('Stitch settings', ...els));
+    const shape = o.kind === 'shape';
+    const line = isLine(o);
+    const mixed = sel.some((x) => x.kind !== o.kind || isLine(x) !== line);
+    const name = h('input', { type: 'text', value: o.name });
+    name.addEventListener('change', () => app.edit(() => (o.name = name.value)));
+    name.addEventListener('keydown', (e) => e.stopPropagation());
+    body.append(section(
+      sel.length > 1 ? `${sel.length} layers` : shape ? line ? 'Line' : 'Shape' : 'Object',
+      sel.length === 1 ? h('label', { class: 'field' }, h('span', null, 'Name'), h('div', { class: 'input' }, name)) : null,
+      h('div', { class: 'toolbar-row' },
+        button('Layers', () => this.show('seq'), 'sm'),
+        button('↑ Earlier', () => app.edit(() => moveInSequence(d, sel, 'up')), 'sm'),
+        button('↓ Later', () => app.edit(() => moveInSequence(d, sel, 'down')), 'sm'),
+        shape && sel.length === 1 ? button('Reshape', () => app.setTool('reshape'), 'sm', 'Edit nodes and handles') : null),
+    ));
+    const chips = (stroke: boolean) => h('div', { class: 'chips' }, palette(d).map((c, i) =>
+      h('button', {
+        class: 'chip' + (sel.every((x) => (stroke ? x.stroke?.ci : x.ci) === i) ? ' active' : ''),
+        style: { background: c },
+        title: `${stroke ? 'Stroke' : line ? 'Line' : 'Fill'} colour ${i + 1} · ${nearestThread(c).name}`,
+        onclick: () => {
+          if (stroke) app.curStrokeColor = i;
+          else app.curColor = i;
+          app.edit(() => sel.forEach((x) => {
+            if (!stroke) x.ci = i;
+            else if (x.stroke) x.stroke.ci = i;
+          }));
+        },
+      }),
+    ));
+    const fields = (params: StitchParams, set: (patch: Partial<StitchParams>) => void) =>
+      TYPE_FIELDS[params.type].map((f) => F[f](params, set)).filter(Boolean) as HTMLElement[];
+    if (mixed) {
+      body.append(section('Mixed selection',
+        h('p', { class: 'hint' }, 'Select matching layers to edit their stitches together.'),
+        h('div', { class: 'toolbar-row' }, ...sel.filter((x, i) => sel.findIndex((y) => y.kind === x.kind && isLine(y) === isLine(x)) === i)
+          .map((x) => button(isLine(x) ? 'Lines' : x.kind === 'shape' ? 'Shapes' : x.kind, () =>
+            app.select(sel.filter((y) => y.kind === x.kind && isLine(y) === isLine(x)).map((y) => y.id)), 'sm')))));
+    } else {
+      const changeMain = (v: StitchType) => app.edit(() => sel.forEach((x) => {
+        if (x.kind === 'manual' || x.sp.type === v) return;
+        const keep = x.sp;
+        if (line) {
+          const width = keep.type === 'none' ? keep.width : strokeWidth(keep);
+          x.line = true;
+          x.sp = isOutlineType(v) ? strokeParams(d, v, width)! : { ...defaultParams('none'), width };
+          return;
+        }
+        x.sp = defaultParams(v);
+        applyFabric(d, x.sp);
+        x.sp.angle = keep.angle;
+        if (isFillType(v) && isFillType(keep.type)) {
+          if (['tatami', 'satin'].includes(v) && ['tatami', 'satin'].includes(keep.type)) x.sp.spacing = keep.spacing;
+          if (x.sp.pullComp > 0) x.sp.pullComp = keep.pullComp || x.sp.pullComp;
+        }
+        if (x.kind === 'text' && (v === 'satin' || v === 'tatami')) x.sp.underlay = 'edge';
+      }));
+      const opts = (list: StitchType[], off: string) => [['none', off], ...list.map((t) => [t, STITCH_LABELS[t]])] as [StitchType, string][];
+      const main = shape
+        ? selectField(line ? 'Line stitch' : 'Fill stitch', sp.type, line ? opts(OUTLINE_TYPES, 'Artwork only') : opts(FILL_TYPES, 'No fill'), changeMain)
+        : selectField('Stitch type', sp.type, typeOptions(o) as any, changeMain);
+      const settings = fields(sp, setAll);
+      body.append(section(shape ? line ? 'Line settings' : 'Fill' : 'Stitch settings', main, chips(false),
+        ...(shape && !line ? [] : settings)));
+      if (shape && !line) {
+        const st = o.stroke;
+        const setStroke = (patch: Partial<StitchParams>) => app.edit(() => sel.forEach((x) => x.stroke && Object.assign(x.stroke.sp, patch)));
+        const choice = (st?.sp.type ?? 'none') as StrokeChoice;
+        const choices = (['none', 'auto', ...OUTLINE_TYPES] as StrokeChoice[]).map((t) => [t,
+          t === 'none' ? 'No stroke' : t === 'auto' ? 'Auto by width' : STITCH_LABELS[t]] as [StrokeChoice, string]);
+        body.append(section('Stroke',
+          selectField('Stroke stitch', choice, choices, (v) => app.edit(() => sel.forEach((x) => {
+            const width = x.stroke ? strokeWidth(x.stroke.sp) : isRun(v as StitchType) ? 0.4 : app.curStrokeWidth;
+            const next = strokeParams(d, v, width);
+            if (!next) delete x.stroke;
+            else x.stroke = { sp: next, ci: x.stroke?.ci ?? app.curStrokeColor };
+          }))),
+          st ? chips(true) : null,
+          ...(st ? fields(st.sp, setStroke) : []),
+        ));
+        if (settings.length) body.append(section('Fill settings', ...settings));
+      }
+      if (o.kind === 'text' && o.text && sel.length === 1) body.append(this.textSection(o));
     }
-    if (sel.every((x) => x.kind === 'shape') && (isFillType(sp.type) || sp.type === 'none' || o.stroke)) {
-      const st = o.stroke;
-      const setStroke = (patch: Partial<StitchParams>) => app.edit(() => sel.forEach((x) => x.stroke && Object.assign(x.stroke.sp, patch)));
-      const cur: StrokeChoice = st ? (st.sp.type as StrokeChoice) : 'none';
-      body.append(
-        section(
-          'Stroke',
-          selectField('Stroke stitch', cur, (['none', 'auto', ...OUTLINE_TYPES] as StrokeChoice[]).map((t) => [t, t === 'none' ? 'No stroke' : t === 'auto' ? 'Auto (satin by width)' : STITCH_LABELS[t as StitchType]] as [StrokeChoice, string]), (v) =>
-            app.edit(() =>
-              sel.forEach((x) => {
-                const nsp = strokeParams(d, v, x.stroke?.sp.width ?? app.curStrokeWidth);
-                if (!nsp) delete x.stroke;
-                else x.stroke = { sp: nsp, ci: x.stroke?.ci ?? app.curStrokeColor };
-              }),
-            ),
-          ),
-          st
-            ? h(
-                'div',
-                { class: 'chips' },
-                palette(d).map((c, i) =>
-                  h('button', { class: 'chip' + (st.ci === i ? ' active' : ''), style: { background: c }, title: `Stroke colour ${i + 1}: ${nearestThread(c).name}`, onclick: () => { app.curStrokeColor = i; app.edit(() => sel.forEach((x) => x.stroke && (x.stroke.ci = i))); } }),
-                ),
-              )
-            : null,
-          ...(st ? ((TYPE_FIELDS[st.sp.type] ?? []).map((f) => F[f](st.sp, setStroke)).filter(Boolean) as HTMLElement[]) : []),
-        ),
-      );
-    }
-    if (sp.type !== 'none') {
+    if (!mixed && (sp.type !== 'none' || o.stroke)) {
       body.append(
         section(
           'Connectors & functions',
@@ -341,7 +370,7 @@ export class Panels {
     this.body.append(
       h(
         'div',
-        { class: 'toolbar-row' },
+        { class: 'toolbar-row seq-tools' },
         button('⤒', () => move('first'), 'sm', 'Stitch first'),
         button('↑', () => move('up'), 'sm', 'Stitch earlier'),
         button('↓', () => move('down'), 'sm', 'Stitch later'),
@@ -350,19 +379,36 @@ export class Panels {
         button('Optimise', () => app.edit((dd) => optimizeSequence(dd, app.selected())), 'sm', 'Branching: reorder same-colour neighbours to shorten connectors and apply closest join'),
       ),
     );
+    const edit = (o: EmbObject) => {
+      app.select([o.id]);
+      this.show('props');
+    };
+    this.body.append(h('p', { class: 'hint' }, 'Stitch order · Drag layers to reorder. Edit opens stitch and shape controls.'));
     const list = h('div', { class: 'seq' });
     let block = 0, lastCi = -1;
     d.objects.forEach((o, idx) => {
-      if (o.ci !== lastCi && o.sp.type !== 'none' && o.visible) {
+      const primary = o.sp.type === 'none' && o.stroke ? o.stroke : o;
+      const color = palette(d)[primary.ci] ?? '#000000';
+      if (primary.ci !== lastCi && primary.sp.type !== 'none' && o.visible) {
         block++;
-        lastCi = o.ci;
-        list.appendChild(h('div', { class: 'seq-block' }, h('i', { style: { background: colorOf(d, o) } }), `Colour block ${block} · ${nearestThread(colorOf(d, o)).name}`));
+        lastCi = primary.ci;
+        list.appendChild(h('div', { class: 'seq-block' }, h('i', { style: { background: color } }), `Colour block ${block} · ${nearestThread(color).name}`));
       }
+      if (o.visible && o.stroke && o.stroke.ci !== lastCi) {
+        block++;
+        lastCi = o.stroke.ci;
+      }
+      const label = (type: StitchType) => type === 'none' ? 'Artwork' : STITCH_LABELS[type].replace(' fill', '');
+      const kind = isLine(o) ? 'Line' : o.kind === 'shape' ? 'Shape' : o.kind;
+      const detail = `${kind} · ${label(primary.sp.type)}` + (o.stroke && primary === o ? ` + ${label(o.stroke.sp.type)}` : '');
+      const after = (e: DragEvent): boolean => e.clientY > row.getBoundingClientRect().top + row.offsetHeight / 2;
       const row = h(
         'div',
         {
           class: 'seq-row' + (app.sel.has(o.id) ? ' sel' : '') + (o.visible ? '' : ' off'),
           draggable: true,
+          ondblclick: () => edit(o),
+          ondragend: () => { this.dragId = null; },
           onclick: (e: MouseEvent) => {
             if (e.shiftKey && app.sel.size) {
               const ids = d.objects.map((x) => x.id);
@@ -377,11 +423,13 @@ export class Panels {
           },
           ondragover: (e: DragEvent) => {
             e.preventDefault();
-            row.classList.add('drop');
+            row.classList.toggle('drop', !after(e));
+            row.classList.toggle('drop-after', after(e));
           },
-          ondragleave: () => row.classList.remove('drop'),
+          ondragleave: () => row.classList.remove('drop', 'drop-after'),
           ondrop: (e: DragEvent) => {
             e.preventDefault();
+            row.classList.remove('drop', 'drop-after');
             const id = this.dragId;
             this.dragId = null;
             if (id === null || id === o.id) return;
@@ -389,16 +437,17 @@ export class Panels {
               const moving = app.sel.has(id) ? dd.objects.filter((x) => app.sel.has(x.id)) : dd.objects.filter((x) => x.id === id);
               if (moving.includes(o)) return;
               const rest = dd.objects.filter((x) => !moving.includes(x));
-              rest.splice(rest.indexOf(o), 0, ...moving);
+              rest.splice(rest.indexOf(o) + Number(after(e)), 0, ...moving);
+              app.sel = new Set(moving.map((x) => x.id));
               dd.objects = rest;
             });
           },
         },
         h('span', { class: 'seq-n' }, idx + 1),
-        h('i', { style: { background: colorOf(d, o) } }),
-        h('span', { class: 'seq-name' }, o.name, o.group ? h('small', null, ` · group ${o.group}`) : null),
-        h('span', { class: 'seq-type' }, STITCH_LABELS[o.sp.type].replace(' fill', '').replace(' (artwork only)', '')),
+        layerPreview(d, o),
+        h('span', { class: 'seq-name', title: o.name + ' · ' + detail }, o.name, o.group ? ` · group ${o.group}` : '', h('small', null, detail)),
         h('span', { class: 'seq-count' }, (counts.get(o.id) ?? 0).toLocaleString('en-US')),
+        h('button', { class: 'btn sm', onclick: (e: Event) => { e.stopPropagation(); edit(o); } }, 'Edit'),
         h('button', { class: 'ico', title: o.visible ? 'Hide' : 'Show', onclick: (e: Event) => { e.stopPropagation(); app.edit(() => (o.visible = !o.visible)); } }, o.visible ? '👁' : '–'),
         h('button', { class: 'ico', title: o.locked ? 'Unlock' : 'Lock', onclick: (e: Event) => { e.stopPropagation(); app.edit(() => (o.locked = !o.locked)); } }, o.locked ? '🔒' : '·'),
       );

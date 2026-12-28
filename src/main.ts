@@ -3,7 +3,7 @@
 
 import './styles.css';
 import { matAround, matRotate, matScale, bboxValid, reverseNodes } from './core/geom';
-import { Design, EmbObject, FILL_TYPES, HOOPS, OUTLINE_TYPES, STITCH_LABELS, StitchType, StrokeChoice, clone, ensureColor, hoopSize, isFillType, newDesign, palette, defaultParams } from './core/model';
+import { Design, EmbObject, FILL_TYPES, HOOPS, OUTLINE_TYPES, STITCH_LABELS, StitchType, StrokeChoice, clone, ensureColor, hoopSize, isFillType, isLine, isOutlineType, newDesign, palette, defaultParams } from './core/model';
 import {
   alignObjects,
   breakApart,
@@ -146,7 +146,7 @@ async function openFiles(files: File[], imageMode: 'ask' | 'trace' | 'backdrop' 
         app.edit((d) => {
           const objs = importSvg(d, text, false);
           if (!objs.length) throw new Error('No visible SVG shapes with a supported fill or stroke.');
-          app.sel = new Set(objs.map((o) => o.id));
+          app.selectImported(objs);
         });
         view.fitDesign();
       } else if (['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp'].includes(ext) || file.type.startsWith('image/')) {
@@ -297,13 +297,26 @@ const cmd = {
         if (o.kind === 'manual' || o.kind === 'column') return;
         if (isFillType(type) && !o.paths.some((p) => p.closed)) o.paths.forEach((p) => (p.closed = true));
         const a = o.sp.angle;
+        if (o.kind === 'shape') {
+          if (isFillType(type) && isOutlineType(o.sp.type)) o.stroke = { sp: o.sp, ci: o.ci };
+          o.line = type === 'none' ? isLine(o) : isOutlineType(type);
+          if (o.line && o.stroke) o.ci = o.stroke.ci;
+          if (!isFillType(type)) delete o.stroke;
+        }
         o.sp = defaultParams(type);
-        if (type === 'none') delete o.stroke;
         o.sp.angle = a;
       }),
     );
   },
-  closeShape: () => needSel() && app.edit(() => sel().forEach((o) => o.kind === 'shape' && o.paths.forEach((p) => (p.closed = true)))),
+  closeShape: () => needSel() && app.edit(() => sel().forEach((o) => {
+    if (o.kind !== 'shape' || o.paths.some((p) => p.nodes.length < 3)) return;
+    o.paths.forEach((p) => (p.closed = true));
+    if (isOutlineType(o.sp.type)) {
+      o.stroke = { sp: o.sp, ci: o.ci };
+      o.sp = defaultParams('none');
+    }
+    delete o.line;
+  })),
   reverse: () => needSel() && app.edit(() => sel().forEach((o) => o.kind !== 'text' && o.paths.forEach((p) => reverseNodes(p.nodes)))),
   togglePlayer() {
     app.sim.on = !app.sim.on;
@@ -703,7 +716,7 @@ app.on((what) => {
   view.request();
   if (what.has('tool')) {
     railButtons.forEach((b, id) => b.classList.toggle('active', id === app.tool));
-    app.status = '';
+    if (!what.has('layers')) app.status = '';
   }
   if (what.has('tool') || what.has('design') || what.has('flags') || what.has('panel') || what.has('sim') || what.has('sel')) renderContext();
   if (what.has('sim') || what.has('plan')) renderPlayer();

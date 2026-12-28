@@ -40,6 +40,8 @@ export function readProject(raw: string): Design {
   if (!Number.isSafeInteger(d.nextGroup) || d.nextGroup < 1) d.nextGroup = 1;
   for (const o of d.objects) {
     if (!Number.isSafeInteger(o?.id) || ids.has(o.id) || !Number.isSafeInteger(o.group) ||
+        (o.line !== undefined && typeof o.line !== 'boolean') ||
+        (o.fillRule !== undefined && o.fillRule !== 'nonzero' && o.fillRule !== 'evenodd') ||
         !validParams(o.sp) || !['shape', 'column', 'text', 'manual'].includes(o.kind) ||
         (o.kind === 'text' && (typeof o.text?.text !== 'string' || !Array.isArray(o.text.m) ||
           o.text.m.length !== 6 || !o.text.m.every(Number.isFinite))) ||

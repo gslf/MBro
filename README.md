@@ -65,7 +65,8 @@ any static web server), `npm test`, `npm run typecheck`.
 
 With the development server running, open
 <http://localhost:5183/tests/svg.html> to check SVG import and re-import
-using your browser's geometry engine. A successful run displays **PASS**.
+and <http://localhost:5183/tests/layers.html> to exercise bitmap import,
+editing, undo and layer ordering. A successful run displays **PASS**.
 
 ### Desktop builds
 
@@ -107,11 +108,11 @@ currently have no publisher certificate.
 | Fill stitches | Tatami (several needle patterns), satin, contour, spiral, radial, stipple, cross stitch, motif fill, zigzag fill, trapunto |
 | Stitch quality | Edge-run / centre-run / zigzag / tatami underlay, pull compensation, automatic satin splitting, stitch shortening, jagged (feathered) edges, accordion spacing (gradient), hand-stitch randomness, tie-in / tie-off, automatic trims |
 | Lettering | 8 bundled fonts, straight / arc / vertical baselines, envelopes, letter and line spacing, team names (one design per name) |
-| Auto-digitizing | Bitmap vectorizer with 30+ parameters and live preview, converts colour regions into fill, satin or outline objects |
+| Auto-digitizing | Editable shapes and centrelines, detected borders, colour controls and live preview |
 | Editing | Transform, align, distribute, group, lock, weld / intersect / exclude / trim / divide, remove overlaps, fill holes, outlines and offsets, knife, break apart, colour blending, manual stitch editing |
 | Layout | Mirror-copy, array, circle / wreath |
 | Production | Design check with one-click fixes, overlap-safe colour sort, basting box, knockdown stitch, multi-hooping with registration crosses, Janome / Elna export checks (hoop rotation, file name, stitch and colour limits) |
-| Sequence | Resequence list, sequence by colour, travel optimisation, stitch player |
+| Layers | Independent SVG and bitmap layers with thumbnails, drag to reorder, sequence by colour, travel optimisation, stitch player |
 | Views | Realistic thread preview, needle points, connectors, function symbols, density map, backdrop image |
 | Threads | Janome 78-colour chart matching, colourways |
 | Files | Project `.mbro`, import SVG / images / JEF / SEW / JPX / PES / PEC / DST / EXP / XXX, export the whole design or selection to JEF / DST / EXP, SVG and PNG previews, printable production worksheet |

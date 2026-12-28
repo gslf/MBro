@@ -60,7 +60,7 @@ export class StitchCache {
   get(obj: EmbObject, hint: Pt | null, exit: Pt | null = null): Block[] {
     const join = obj.sp.closestJoin || obj.stroke?.sp.closestJoin;
     const h = (join && hint ? `${hint.x},${hint.y}` : '') + (join && exit ? `>${exit.x},${exit.y}` : '');
-    const key = h + '|' + JSON.stringify([obj.kind, obj.paths, obj.sp, obj.stroke?.sp]);
+    const key = h + '|' + JSON.stringify([obj.kind, obj.fillRule, obj.paths, obj.sp, obj.stroke?.sp]);
     const e = this.map.get(obj.id);
     if (e && e.key === key) return e.blocks;
     let blocks: Block[];

@@ -27,7 +27,7 @@ import {
   rotatePt,
   toExPolys,
 } from '../geom';
-import { EmbObject, StitchParams, isFillType } from '../model';
+import { EmbObject, StitchParams, fillRule, isFillType, isRun } from '../model';
 import { motifById } from './motifs';
 import { Router } from './route';
 
@@ -1302,7 +1302,7 @@ function generateMain(obj: EmbObject, hint: Pt | null, exitHint: Pt | null): Blo
   }
 
   if (isFillType(sp.type)) {
-    const exs = toExPolys(objectRings(obj), obj.kind === 'text' ? 'nonzero' : 'evenodd');
+    const exs = toExPolys(objectRings(obj), fillRule(obj));
     // nearest-first ordering of the separate regions
     let pos = start;
     const todo = exs.filter((e) => Math.abs(polyArea(e.outer)) > 0.2);
@@ -1335,7 +1335,14 @@ function generateMain(obj: EmbObject, hint: Pt | null, exitHint: Pt | null): Blo
   // outline types: every path is stitched on its own
   for (const p of obj.paths) {
     if (p.nodes.length < 2) continue;
-    genOutlinePath(b, flattenPath(p), p.closed, sp, rnd);
+    const poly = flattenPath(p);
+    // A single thread cannot change diameter. Sew wider runs as parallel
+    // tracks, alternating direction to keep travel at the ends of the line.
+    const rows = sp.parallel && isRun(sp.type) ? Math.min(30, Math.max(1, Math.round(sp.width / 0.4))) : 1;
+    for (let i = 0; i < rows; i++) {
+      const row = rows === 1 ? poly : offsetPolyline(poly, (i / (rows - 1) - 0.5) * (sp.width - 0.4), p.closed);
+      genOutlinePath(b, i % 2 ? row.reverse() : row, p.closed, sp, rnd);
+    }
   }
   return b.finish();
 }

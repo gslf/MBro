@@ -76,6 +76,8 @@ export interface StitchParams {
   angle: number;
   /** Width of satin lines, zigzags, blanket and stem stitches (mm). */
   width: number;
+  /** Explicit run band. Legacy single runs stored an unused width of 3 mm. */
+  parallel?: boolean;
   /** Number of passes for runs, repetitions for bean stitches. */
   repeats: number;
   /** Tatami needle penetration pattern. */
@@ -137,6 +139,9 @@ export interface EmbObject {
   name: string;
   /** shape: any outline/fill. column: paths[0]/paths[1] are the two rails. */
   kind: 'shape' | 'column' | 'text' | 'manual';
+  /** Retain the identity of closed centrelines even in artwork mode. */
+  line?: boolean;
+  fillRule?: 'nonzero' | 'evenodd';
   /** Manual paths can retain the machine's explicit travel between runs. */
   paths: (Path & { travelBefore?: 'jump' | 'trim' })[];
   /** Index into the active colourway palette. */
@@ -153,6 +158,15 @@ export interface EmbObject {
   /** Connector to the next object. */
   trimAfter?: 'auto' | 'always' | 'never';
 }
+
+export const isLine = (o: EmbObject) => o.kind === 'shape' &&
+  (o.line || isOutlineType(o.sp.type) || !o.paths.some((p) => p.closed));
+export const hasFill = (o: EmbObject) => isFillType(o.sp.type) ||
+  (o.sp.type === 'none' && !o.stroke && !isLine(o) && o.paths.some((p) => p.closed));
+export const fillRule = (o: EmbObject) => o.kind === 'text' ? 'nonzero' : o.fillRule ?? 'evenodd';
+export const isRun = (type: StitchType) => ['run', 'triple', 'backstitch', 'sculpture'].includes(type);
+export const strokeWidth = (sp: StitchParams) => isRun(sp.type) && sp.parallel === undefined ? 0.4 :
+  sp.type === 'motifrun' ? sp.motifSize : sp.width;
 
 export interface Hoop {
   id: string;
@@ -402,7 +416,9 @@ export function strokeParams(d: Design, choice: StrokeChoice, width: number): St
   const type: OutlineType = choice === 'auto' ? (width < AUTO_SATIN_MIN ? 'run' : 'satinline') : choice;
   const sp = defaultParams(type);
   applyFabric(d, sp);
-  if (type !== 'run' && type !== 'triple' && type !== 'backstitch' && type !== 'sculpture' && type !== 'motifrun') sp.width = Math.max(0.6, width);
+  sp.width = Math.max(0.1, Math.min(12, width));
+  if (isRun(type)) sp.parallel = choice !== 'auto';
+  if (type === 'motifrun') sp.motifSize = Math.max(1, width);
   if (type === 'satinline') sp.underlay = width >= 4 ? 'center+zigzag' : width >= 1.8 ? 'center' : 'none';
   return sp;
 }
@@ -410,13 +426,15 @@ export function strokeParams(d: Design, choice: StrokeChoice, width: number): St
 /** Builds a new shape object from a fill choice and a stroke choice (vector-drawing style). */
 export function makeStyledObject(d: Design, paths: Path[], closed: boolean, fill: StitchType, fillCi: number, stroke: StrokeChoice, strokeWidth: number, strokeCi: number, name?: string): EmbObject {
   const ssp = strokeParams(d, stroke, strokeWidth);
-  if (closed && fill !== 'none') {
+  if (closed) {
     const o = makeObject(d, 'shape', paths, fill, fillCi, name);
     if (ssp) o.stroke = { sp: ssp, ci: strokeCi };
     return o;
   }
   const o = makeObject(d, 'shape', paths, ssp ? ssp.type : 'none', strokeCi, name);
+  o.line = true;
   if (ssp) o.sp = ssp;
+  else o.sp.width = strokeWidth;
   return o;
 }
 

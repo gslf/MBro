@@ -30,7 +30,7 @@ Il download avviene in background. Salva il progetto prima di uscire.
 - Su Windows e Linux l’aggiornamento si installa alla chiusura. Con il pacchetto
   Debian il sistema può chiedere la password. Conserva l’AppImage in una
   cartella in cui hai il permesso di scrivere.
-- Su macOS, con la firma ad hoc della versione 0.1.0, scegli **Show in Finder**,
+- Su macOS, con le versioni firmate ad hoc, scegli **Show in Finder**,
   estrai lo ZIP scaricato, chiudi MBro e sostituisci l’app in Applicazioni.
 
 ## Recuperare un progetto dal browser

@@ -1,7 +1,7 @@
 // Modal dialogs: auto-digitize / vectorize, export, layout tools, settings, worksheet.
 
 import { Path, segmentBezier } from '../core/geom';
-import { FABRICS, FILL_TYPES, HOOPS, OUTLINE_TYPES, STITCH_LABELS, StitchType, clone, ensureColor, hoopSize, palette } from '../core/model';
+import { FABRICS, FILL_TYPES, HOOPS, OUTLINE_TYPES, STITCH_LABELS, StitchType, StrokeChoice, isRun, clone, ensureColor, hoopSize, palette } from '../core/model';
 import {
   TRACE_OBJECT_DEFAULTS,
   TraceToObjectsOptions,
@@ -23,6 +23,7 @@ import { JEF_HOOPS, jefPalette, rotatePlan, writeDst, writeExp, writeJef } from 
 import { StitchCache, buildPlan } from '../core/stitch/plan';
 import { loadFont } from '../core/text';
 import { nearestThread, threadByIndex } from '../core/threads';
+import { linkBorders } from '../core/vectorize/borders';
 import { RawImage, TraceResult, VECTORIZE_DEFAULTS, VectorizeParams, vectorize } from '../core/vectorize/trace';
 import { matTranslate } from '../core/geom';
 import { App } from './app';
@@ -84,23 +85,23 @@ export function message(title: string, text: string) {
 // Auto-digitize / vectorize
 // ---------------------------------------------------------------------------
 const PRESETS: Record<string, { label: string; p: Partial<VectorizeParams>; o: Partial<TraceToObjectsOptions> }> = {
-  logo: { label: 'Logo / clipart', p: { mode: 'color', colors: 6, blur: 1, modeFilter: 1, despeckle: 30, simplify: 1, smoothIter: 1, background: 'auto' }, o: {} },
+  logo: { label: 'Logo / clipart', p: {}, o: {} },
   detail: { label: 'Detailed illustration', p: { mode: 'color', colors: 12, blur: 0, modeFilter: 0, despeckle: 10, simplify: 0.6, smoothIter: 1, minArea: 0.6, mergeDist: 14, maxSize: 900 }, o: { satinBelow: 4 } },
   photo: { label: 'Photo (posterize)', p: { mode: 'color', colors: 8, blur: 3, modeFilter: 3, despeckle: 120, simplify: 1.6, smoothIter: 2, minArea: 6, background: 'none', layering: 'stacked', overlap: 0 }, o: { satinBelow: 0, angleMode: 'alternate' } },
-  line: { label: 'Line art / silhouette', p: { mode: 'bw', threshold: 128, blur: 1, modeFilter: 1, despeckle: 20, simplify: 0.8, smoothIter: 1, background: 'none' }, o: { satinBelow: 5 } },
+  line: { label: 'Line art / silhouette', p: { mode: 'bw', threshold: 128, lineMaxMm: 5, blur: 0, modeFilter: 0, despeckle: 5, simplify: 0.8, smoothIter: 1, background: 'none' }, o: { satinBelow: 5 } },
   gray: { label: 'Greyscale shading', p: { mode: 'gray', colors: 4, blur: 2, modeFilter: 2, despeckle: 60, simplify: 1.2, background: 'none', layering: 'stacked', overlap: 0 }, o: { satinBelow: 0, angleMode: 'fixed' } },
 };
 
 function drawPath(ctx: CanvasRenderingContext2D, p: Path) {
   const n = p.nodes.length;
   ctx.moveTo(p.nodes[0].x, p.nodes[0].y);
-  for (let i = 0; i < n; i++) {
+  for (let i = 0; i < (p.closed ? n : n - 1); i++) {
     const b = segmentBezier(p, i);
     const q = p.nodes[(i + 1) % n];
     if (b) ctx.bezierCurveTo(b[1].x, b[1].y, b[2].x, b[2].y, b[3].x, b[3].y);
     else ctx.lineTo(q.x, q.y);
   }
-  ctx.closePath();
+  if (p.closed) ctx.closePath();
 }
 
 export function vectorizeDialog(app: App, view: View, img: HTMLImageElement, dataUrl: string) {
@@ -110,6 +111,10 @@ export function vectorizeDialog(app: App, view: View, img: HTMLImageElement, dat
   const aspect = img.naturalHeight / img.naturalWidth;
   p.widthMm = Math.round(Math.min(hoop.w * 0.85, (hoop.h * 0.85) / aspect));
   let result: TraceResult | null = null;
+  let attach = true;
+  let elapsed = 0;
+  const thread = (color: string) => o.matchThreads && !o.artwork ? nearestThread(color).rgb : color;
+  let preset = 'logo';
   let mode: 'vectors' | 'reduced' | 'original' | 'nodes' = 'vectors';
   const omitted = new Set<string>();
   let timer = 0;
@@ -131,8 +136,23 @@ export function vectorizeDialog(app: App, view: View, img: HTMLImageElement, dat
     return cx.getImageData(0, 0, w, hh);
   };
 
+  const visibleLayers = (r: TraceResult) => {
+    const layers = r.layers.filter((l) => !omitted.has(l.color));
+    return attach && !o.artwork ? linkBorders(layers, r.scale, p.overlap) : layers;
+  };
   const paint = () => {
     const r = result;
+    const layers = r ? visibleLayers(r) : [];
+    if (r) {
+      const shapes = layers.flatMap((l) => l.shapes);
+      const lines = shapes.filter((s) => s.lineWidth !== undefined).length;
+      const borders = shapes.filter((s) => s.border).length;
+      const nodes = shapes.reduce((total, shape) => total + shape.paths.reduce((n, path) => n + path.nodes.length, 0), 0);
+      const colours = r.layers.filter((l) => !omitted.has(l.color)).length;
+      const count = (n: number, label: string) => `${n} ${label}${n === 1 ? '' : 's'}`;
+      stats.textContent = [count(colours, 'colour'), count(shapes.length - lines, 'shape'), count(lines, 'line'),
+        ...(borders ? [count(borders, 'linked border')] : []), count(nodes, 'node'), `${p.widthMm} × ${(p.widthMm * aspect).toFixed(0)} mm`, `${elapsed} ms`].join(' · ');
+    }
     const box = canvas.parentElement!.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
     const cw = Math.max(200, box.width - 2), ch = Math.max(200, box.height - 2);
@@ -170,13 +190,19 @@ export function vectorizeDialog(app: App, view: View, img: HTMLImageElement, dat
     ctx.save();
     ctx.translate(x0 + iw / 2, y0 + ih / 2);
     ctx.scale(s, s);
-    for (const layer of r.layers) {
-      if (omitted.has(layer.color)) continue;
-      ctx.fillStyle = o.matchThreads && !o.artwork ? nearestThread(layer.color).rgb : layer.color;
+    for (const layer of layers) {
+      ctx.fillStyle = thread(layer.color);
       for (const sh of layer.shapes) {
         ctx.beginPath();
         for (const pa of sh.paths) drawPath(ctx, pa);
-        ctx.fill('evenodd');
+        if (sh.lineWidth === undefined) ctx.fill('evenodd');
+        const border = o.outline === 'none' ? sh.border : undefined;
+        if (sh.lineWidth !== undefined || border || (!o.artwork && o.outline !== 'none')) {
+          ctx.lineWidth = sh.lineWidth ?? border?.width ?? o.outlineWidth;
+          ctx.lineCap = ctx.lineJoin = 'round';
+          ctx.strokeStyle = border ? thread(border.color) : sh.lineWidth !== undefined || o.outlineColor === 'same' ? ctx.fillStyle : o.outlineColor;
+          ctx.stroke();
+        }
         if (mode === 'nodes') {
           ctx.lineWidth = 0.8 / s;
           ctx.strokeStyle = '#000';
@@ -185,8 +211,7 @@ export function vectorizeDialog(app: App, view: View, img: HTMLImageElement, dat
       }
     }
     if (mode === 'nodes') {
-      for (const layer of r.layers) {
-        if (omitted.has(layer.color)) continue;
+      for (const layer of layers) {
         for (const sh of layer.shapes) for (const pa of sh.paths) for (const n of pa.nodes) {
           ctx.fillStyle = n.c ? '#0ea5e9' : '#f59e0b';
           ctx.fillRect(n.x - 1.5 / s, n.y - 1.5 / s, 3 / s, 3 / s);
@@ -213,14 +238,14 @@ export function vectorizeDialog(app: App, view: View, img: HTMLImageElement, dat
       const r = result;
       const updateAction = () => dialog.enablePrimary(result === r && r.layers.some((l) => !omitted.has(l.color)));
       updateAction();
-      stats.textContent = `${r.layers.length} colours · ${r.shapeCount} shapes · ${r.nodeCount} nodes · ${p.widthMm} × ${(p.widthMm * aspect).toFixed(0)} mm · ${(performance.now() - t0).toFixed(0)} ms`;
+      elapsed = Math.round(performance.now() - t0);
       clear(layerBox);
       for (const l of r.layers) {
         const t = nearestThread(l.color);
         const chip = h('button', {
           class: 'chip big' + (omitted.has(l.color) ? ' off' : ''),
           style: { background: l.color },
-          title: `${l.color} → ${t.name} (${t.code}), ${l.shapes.length} shapes. Click to omit / include this colour.`,
+          title: `${l.color} → ${t.name} (${t.code}), ${l.shapes.length} layers. Click to omit / include this colour.`,
           onclick: () => {
             if (omitted.has(l.color)) omitted.delete(l.color);
             else omitted.add(l.color);
@@ -249,12 +274,22 @@ export function vectorizeDialog(app: App, view: View, img: HTMLImageElement, dat
     controls.append(
       section(
         'Preset',
-        selectField('Start from', 'logo', Object.entries(PRESETS).map(([k, v]) => [k, v.label] as [string, string]), (k) => {
+        selectField('Start from', preset, Object.entries(PRESETS).map(([k, v]) => [k, v.label] as [string, string]), (k) => {
+          preset = k;
           Object.assign(p, VECTORIZE_DEFAULTS, { widthMm: p.widthMm }, PRESETS[k].p);
           Object.assign(o, TRACE_OBJECT_DEFAULTS, PRESETS[k].o);
           build();
           run();
         }),
+      ),
+      section(
+        'Shapes & lines',
+        p.layering === 'cutout' ? rangeField('Trace lines up to', p.lineMaxMm, setR('lineMaxMm'), { min: 0, max: 12, step: 0.1, unit: ' mm', live: false }) : null,
+        p.layering === 'cutout' && p.lineMaxMm > 0 && !o.artwork ?
+          selectField('Line stitch', o.lineStitch, (['auto', ...OUTLINE_TYPES] as StrokeChoice[]).map((t) => [t, t === 'auto' ? 'Auto by width' : STITCH_LABELS[t as StitchType]] as [StrokeChoice, string]), (v) => { o.lineStitch = v; }) : null,
+        p.layering === 'cutout' && p.lineMaxMm > 0 && !o.artwork ?
+          checkField('Link matching borders to shapes', attach, (v) => { attach = v; paint(); }, 'A closed line matching a solid fill becomes its editable stroke. Turn off to keep separate lines.') : null,
+        h('p', { class: 'hint' }, p.layering === 'cutout' ? 'Thin strokes become editable centrelines. Set to 0 for shapes only. Each region and line gets its own layer.' : 'Stacked artwork uses fills only. Choose Cut-out under Layout to detect lines.'),
       ),
       section(
         'Image preparation',
@@ -304,7 +339,7 @@ export function vectorizeDialog(app: App, view: View, img: HTMLImageElement, dat
           p.widthMm = v;
           run();
         }, { min: 5, max: 400, step: 1, unit: 'mm', title: `Height follows the image proportions. Hoop: ${hoop.w} × ${hoop.h} mm.` }),
-        selectField('Layering', p.layering, [['cutout', 'Cut-out (regions side by side)'], ['stacked', 'Stacked (larger regions run underneath)']], set('layering'), 'Stacked avoids gaps but adds stitches under the top layers.'),
+        selectField('Layering', p.layering, [['cutout', 'Cut-out (regions side by side)'], ['stacked', 'Stacked (larger regions run underneath)']], setR('layering'), 'Stacked avoids gaps but adds stitches under the top layers.'),
         rangeField('Overlap between regions', p.overlap, set('overlap'), { min: -0.5, max: 1.5, step: 0.05, unit: ' mm', title: 'Grows every shape slightly so neighbouring regions overlap instead of leaving gaps.' }),
         selectField('Stitching order', p.order, [['area', 'Largest colour first'], ['luminance', 'Light to dark'], ['palette', 'As quantized']], set('order')),
       ),
@@ -319,10 +354,16 @@ export function vectorizeDialog(app: App, view: View, img: HTMLImageElement, dat
         !o.artwork ? numField('Satin for details narrower than', o.satinBelow, (v) => (o.satinBelow = v), { min: 0, max: 12, step: 0.5, unit: 'mm', title: 'Thin regions are stitched as satin. 0 = always use the fill stitch.' }) : null,
         !o.artwork ? selectField('Stitch angles', o.angleMode, [['auto', 'Automatic (by shape direction)'], ['alternate', 'Alternate ±90°'], ['fixed', 'Same angle everywhere']], (v) => { o.angleMode = v; build(); }) : null,
         !o.artwork && o.angleMode !== 'auto' ? numField('Angle', o.angle, (v) => (o.angle = v), { min: 0, max: 180, step: 5, unit: '°' }) : null,
-        !o.artwork ? selectField('Outlines', o.outline, [['none', 'None'], ['run', 'Single run'], ['triple', 'Triple run'], ['satinline', 'Satin line']], (v) => { o.outline = v; build(); }) : null,
-        !o.artwork && o.outline !== 'none' ? selectField('Outline colour', o.outlineColor === 'same' ? 'same' : 'custom', [['same', 'Same as the region'], ['custom', 'Black']], (v) => (o.outlineColor = v === 'same' ? 'same' : '#000000')) : null,
+        !o.artwork ? selectField('Shape outline', o.outline, (['none', ...OUTLINE_TYPES] as const).map((t) => [t, t === 'none' ? 'No added outline' : STITCH_LABELS[t]] as [typeof o.outline, string]), (v) => {
+          o.outline = v;
+          o.outlineWidth = isRun(v) ? 0.4 : 1.5;
+          build();
+          paint();
+        }) : null,
+        !o.artwork && o.outline !== 'none' ? numField('Outline width', o.outlineWidth, (v) => { o.outlineWidth = v; paint(); }, { min: 0.4, max: 12, step: 0.1, unit: 'mm' }) : null,
+        !o.artwork && o.outline !== 'none' ? selectField('Outline colour', o.outlineColor === 'same' ? 'same' : 'custom', [['same', 'Same as the region'], ['custom', 'Custom']], (v) => { o.outlineColor = v === 'same' ? 'same' : '#000000'; build(); paint(); }) : null,
+        !o.artwork && o.outline !== 'none' && o.outlineColor !== 'same' ? colorField('Outline thread', o.outlineColor, (v) => { o.outlineColor = v; paint(); }) : null,
         !o.artwork ? checkField('Match colours to Janome threads', o.matchThreads, (v) => { o.matchThreads = v; paint(); }) : null,
-        checkField('One object per colour (instead of per region)', o.perColorObject, (v) => (o.perColorObject = v)),
         checkField('Keep the image as a dimmed backdrop', o.backdrop, (v) => (o.backdrop = v)),
       ),
     );
@@ -348,11 +389,11 @@ export function vectorizeDialog(app: App, view: View, img: HTMLImageElement, dat
         primary: true,
         action: () => {
           if (!result) return false;
-          const r: TraceResult = { ...result, layers: result.layers.filter((l) => !omitted.has(l.color)) };
+          const r: TraceResult = { ...result, layers: visibleLayers(result) };
           app.edit((d) => {
-            const objs = traceToObjects(d, r, o.artwork ? { ...o, fill: 'none', outline: 'none', matchThreads: false, satinBelow: 0 } : o);
+            const objs = traceToObjects(d, r, o.artwork ? { ...o, fill: 'none', outline: 'none', lineStitch: 'none', matchThreads: false, satinBelow: 0 } : o);
             if (o.backdrop) d.bg = { src: dataUrl, x: -p.widthMm / 2, y: (-p.widthMm * aspect) / 2, w: p.widthMm, h: p.widthMm * aspect, opacity: 0.35, visible: true, locked: true };
-            app.sel = new Set(objs.map((x) => x.id));
+            app.selectImported(objs);
           });
           view.fitDesign();
         },

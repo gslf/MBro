@@ -1,7 +1,8 @@
 // SVG import (via the browser's own SVG geometry engine) and export.
 
-import { PNode, Path, Pt, segmentBezier, simplify } from '../core/geom';
-import { Design, EmbObject, colorOf, ensureColor, hoopSize, isFillType, makeStyledObject, palette } from '../core/model';
+import { Path, flattenPath, segmentBezier } from '../core/geom';
+import { Design, EmbObject, colorOf, ensureColor, hoopSize, hasFill, fillRule, isLine, makeStyledObject, palette, strokeWidth } from '../core/model';
+import { splitIslands, svgPaths } from '../core/vectorize/svg';
 import { COLOR, Plan, ST } from '../core/stitch/plan';
 import { rgbToHex } from '../core/threads';
 
@@ -12,24 +13,73 @@ function cssToHex(c: string): string | null {
   return rgbToHex(+m[1], +m[2], +m[3]);
 }
 
-function toNodes(pts: Pt[], closed: boolean): PNode[] {
-  const s = simplify(pts, 0.06, closed);
-  const n = s.length;
-  const cos = Math.cos((40 * Math.PI) / 180);
-  return s.map((q, i) => {
-    if (!closed && (i === 0 || i === n - 1)) return { x: q.x, y: q.y };
-    const a = s[(i - 1 + n) % n], b = s[(i + 1) % n];
-    const ux = q.x - a.x, uy = q.y - a.y, vx = b.x - q.x, vy = b.y - q.y;
-    const lu = Math.hypot(ux, uy) || 1, lv = Math.hypot(vx, vy) || 1;
-    return (ux * vx + uy * vy) / (lu * lv) < cos ? { x: q.x, y: q.y } : { x: q.x, y: q.y, c: true };
-  });
+const ns = 'http://www.w3.org/2000/svg';
+
+// Expand local references before mounting the isolated tree. Bound recursive
+// expansion and never fetch remote documents.
+function expandUses(svg: Element) {
+  const sources = new Map(Array.from(svg.querySelectorAll('[id]'), (el) => [el.id, el]));
+  let budget = 30000;
+  const expand = (root: Element, ancestors: string[]) => {
+    for (const use of root.querySelectorAll('use')) {
+      const ref = use.getAttribute('href') ?? use.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? '';
+      const source = ref.startsWith('#') && sources.get(ref.slice(1));
+      if (!source || ancestors.includes(ref) || ancestors.length > 24) {
+        use.remove();
+        continue;
+      }
+      budget -= source.querySelectorAll('*').length + 1;
+      if (budget < 0) throw new Error('Too many nested SVG references.');
+      const make = (name: string) => svg.ownerDocument.createElementNS(ns, name);
+      const group = make('g');
+      for (const a of use.attributes) {
+        if (!['href', 'x', 'y', 'width', 'height'].includes(a.localName)) group.setAttributeNS(a.namespaceURI, a.name, a.value);
+      }
+      const offset = make('g');
+      offset.setAttribute('transform', `translate(${parseFloat(use.getAttribute('x')!) || 0} ${parseFloat(use.getAttribute('y')!) || 0})`);
+      const clone = source.cloneNode(true) as Element;
+      if (source.localName === 'symbol') {
+        const viewport = make('svg');
+        for (const a of clone.attributes) viewport.setAttributeNS(a.namespaceURI, a.name, a.value);
+        for (const dim of ['width', 'height']) if (use.hasAttribute(dim)) viewport.setAttribute(dim, use.getAttribute(dim)!);
+        viewport.append(...clone.childNodes);
+        offset.append(viewport);
+      } else offset.append(clone);
+      group.append(offset);
+      expand(group, [...ancestors, ref]);
+      use.replaceWith(group);
+    }
+  };
+  expand(svg, []);
+}
+
+function geometry(el: SVGGeometryElement) {
+  const tag = el.localName;
+  if (tag === 'path') return el.getAttribute('d') ?? '';
+  if (tag === 'polygon' || tag === 'polyline') {
+    const points = (el as SVGPolylineElement).points;
+    return 'M' + Array.from(points, (p) => `${p.x} ${p.y}`).join(' ') + (tag === 'polygon' ? 'Z' : '');
+  }
+  if (tag === 'line') {
+    const a = el.getPointAtLength(0), b = el.getPointAtLength(el.getTotalLength());
+    return `M${a.x} ${a.y}L${b.x} ${b.y}`;
+  }
+  const { x, y, width: w, height: h } = el.getBBox();
+  const r = el as SVGRectElement;
+  const a = tag === 'rect' ? r.rx.baseVal.value : w / 2;
+  const b = tag === 'rect' ? r.ry.baseVal.value : h / 2;
+  const rx = Math.min(w / 2, a || b), ry = Math.min(h / 2, b || a);
+  if (!rx || !ry) return `M${x} ${y}h${w}v${h}h${-w}Z`;
+  const arc = `a${rx} ${ry} 0 0 1 `;
+  const dx = w - 2 * rx, dy = h - 2 * ry;
+  return `M${x + rx} ${y}${dx ? 'h' + dx : ''}${arc}${rx} ${ry}${dy ? 'v' + dy : ''}${arc}${-rx} ${ry}` +
+    `${dx ? 'h' + -dx : ''}${arc}${-rx} ${-ry}${dy ? 'v' + -dy : ''}${arc}${rx} ${-ry}Z`;
 }
 
 /** Imports the geometry of an SVG document as design objects (fills and outlines). */
 export function importSvg(d: Design, text: string, asArtwork: boolean): EmbObject[] {
   const parser = new DOMParser();
   let root = parser.parseFromString(text, 'image/svg+xml').documentElement;
-  const ns = 'http://www.w3.org/2000/svg';
   if (root.localName === 'svg' && !root.namespaceURI) {
     // SVG snippets copied from HTML often omit the XML namespace.
     root.setAttribute('xmlns', ns);
@@ -42,7 +92,7 @@ export function importSvg(d: Design, text: string, asArtwork: boolean): EmbObjec
   host.setAttribute('sandbox', 'allow-same-origin');
   host.style.cssText = 'position:fixed;left:-99999px;top:0;width:1000px;height:1000px;pointer-events:none';
   document.body.appendChild(host);
-  const items: { paths: { pts: Pt[]; closed: boolean }[]; fill: string | null; stroke: string | null; strokeW: number }[] = [];
+  const items: { paths: Path[]; name: string; rule: 'evenodd' | 'nonzero'; fill: string | null; stroke: string | null; strokeW: number }[] = [];
   try {
     const frame = host.contentDocument!;
     const policy = frame.createElement('meta');
@@ -53,9 +103,24 @@ export function importSvg(d: Design, text: string, asArtwork: boolean): EmbObjec
       wrapper.style.cssText = 'all:initial!important;display:block!important;width:100%!important;height:100%!important';
     }
     const svg = frame.importNode(root, true);
-    svg.querySelectorAll('script,foreignObject,image,use,animate,animateTransform,set,[data-mbro-preview]').forEach((el) => el.remove());
+    svg.querySelectorAll('script,foreignObject,image,animate,animateTransform,set,[data-mbro-preview]').forEach((el) => el.remove());
+    expandUses(svg);
     frame.body.appendChild(svg);
     const style = (node: Element) => frame.defaultView!.getComputedStyle(node);
+    const paint = (value: string) => {
+      // Gradients cannot be sewn with one continuous thread. Retain the
+      // element using its first visible solid stop as the editable colour.
+      const id = /url\(["']?#([^"')]+)["']?\)/.exec(value)?.[1];
+      if (id) {
+        const stops = frame.getElementById(id)?.querySelectorAll('stop');
+        for (const stop of stops ?? []) {
+          const s = style(stop);
+          const hex = cssToHex(s.stopColor);
+          if (+s.stopOpacity && hex) return hex;
+        }
+      }
+      return cssToHex(value);
+    };
     const els = svg.querySelectorAll<SVGGeometryElement>('path,rect,circle,ellipse,line,polyline,polygon');
     els.forEach((el) => {
       if (el.closest('defs,clipPath,mask,symbol,pattern,marker')) return;
@@ -66,49 +131,34 @@ export function importSvg(d: Design, text: string, asArtwork: boolean): EmbObjec
         const s = style(node);
         if (s.display === 'none' || +s.opacity === 0) return;
       }
-      const fill = +cs.fillOpacity > 0 ? cssToHex(cs.fill) : null;
-      const stroke = +cs.strokeOpacity > 0 && parseFloat(cs.strokeWidth) > 0 ? cssToHex(cs.stroke) : null;
+      const fill = +cs.fillOpacity > 0 ? paint(cs.fill) : null;
+      const stroke = +cs.strokeOpacity > 0 && parseFloat(cs.strokeWidth) > 0 ? paint(cs.stroke) : null;
       if (!fill && !stroke) return;
-      const m = el.getCTM();
-      if (!m) return;
-      const map = (p: DOMPoint | SVGPoint): Pt => ({ x: m.a * p.x + m.c * p.y + m.e, y: m.b * p.x + m.d * p.y + m.f });
-      const scale = Math.sqrt(Math.abs(m.a * m.d - m.b * m.c)) || 1;
-      // sub-paths: sample the stretch of the full path that each prefix adds
-      let ranges: { from: number; to: number; closed: boolean }[] = [];
-      const total = el.getTotalLength();
-      if (!total) return;
-      const tag = el.tagName.toLowerCase();
-      if (tag === 'path') {
-        const dAttr = el.getAttribute('d') ?? '';
-        const parts = dAttr.split(/(?=[Mm])/).filter((s) => s.trim());
-        const probe = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-        let prefix = '', from = 0;
-        for (const part of parts) {
-          prefix += part;
-          probe.setAttribute('d', prefix);
-          const to = probe.getTotalLength();
-          if (to - from > 1e-6) ranges.push({ from, to, closed: /[zZ]\s*$/.test(part.trim()) });
-          from = to;
-        }
-      } else {
-        ranges = [{ from: 0, to: total, closed: tag !== 'line' && tag !== 'polyline' }];
+      const m = el.getScreenCTM();
+      if (!m || !el.getTotalLength()) return;
+      const scale = cs.vectorEffect === 'non-scaling-stroke' ? 1 : Math.sqrt(Math.abs(m.a * m.d - m.b * m.c));
+      const paths = svgPaths(geometry(el), [m.a, m.b, m.c, m.d, m.e, m.f]);
+      const name = el.getAttribute('inkscape:label') || el.getAttribute('aria-label') || el.querySelector('title')?.textContent ||
+        el.id || el.closest('g[id]')?.id || '';
+      const rule = cs.fillRule === 'evenodd' ? 'evenodd' : 'nonzero';
+      const strokeW = parseFloat(cs.strokeWidth) * scale;
+      const filled = paths.filter((p) => {
+        if (!fill || p.nodes.length < 3) return false;
+        // Signed area can vanish for two lobes of a self-crossing path.
+        const points = flattenPath(p, 1), a = points[0];
+        const b = points.find((q) => q.x !== a.x || q.y !== a.y);
+        return b && points.some((q) => Math.abs((b.x - a.x) * (q.y - a.y) - (b.y - a.y) * (q.x - a.x)) > 1e-8);
+      });
+      // SVG closes open fills implicitly. Never sew that extra edge.
+      const shared = filled.every((p) => p.closed);
+      if (filled.length) items.push({
+        paths: shared ? filled : filled.map((p) => ({ closed: true, nodes: structuredClone(p.nodes) })),
+        name, rule, fill, stroke: shared ? stroke : null, strokeW,
+      });
+      if (stroke) for (const path of paths) {
+        if (shared && filled.includes(path)) continue;
+        items.push({ paths: [path], name, rule, fill: null, stroke, strokeW });
       }
-      const paths: { pts: Pt[]; closed: boolean }[] = [];
-      for (const r of ranges) {
-        const len = r.to - r.from;
-        const n = Math.max(2, Math.min(4000, Math.ceil((len * scale) / 0.6)));
-        const pts: Pt[] = [];
-        for (let i = 0; i <= n; i++) {
-          // stay just inside the range so we never sample the next sub-path
-          const s = r.from + Math.min(len - 1e-4, Math.max(1e-4, (len * i) / n));
-          pts.push(map(el.getPointAtLength(s)));
-        }
-        if (r.closed) pts.pop();
-        if (pts.length >= 2) paths.push({ pts, closed: r.closed });
-      }
-      if (!paths.length) return;
-      if (!stroke && !paths.some((p) => p.closed)) return;
-      items.push({ paths, fill, stroke, strokeW: parseFloat(cs.strokeWidth) * scale });
     });
   } finally {
     host.remove();
@@ -116,7 +166,7 @@ export function importSvg(d: Design, text: string, asArtwork: boolean): EmbObjec
   if (!items.length) return [];
   // px (96 dpi) -> mm, then centre and fit into the hoop if needed
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (const it of items) for (const p of it.paths) for (const q of p.pts) {
+  for (const it of items) for (const p of it.paths) for (const q of flattenPath(p, 1)) {
     x0 = Math.min(x0, q.x);
     y0 = Math.min(y0, q.y);
     x1 = Math.max(x1, q.x);
@@ -127,31 +177,35 @@ export function importSvg(d: Design, text: string, asArtwork: boolean): EmbObjec
   const w = (x1 - x0) * k, hh = (y1 - y0) * k;
   if (w > hoop.w * 0.95 || hh > hoop.h * 0.95) k *= Math.min((hoop.w * 0.9) / w, (hoop.h * 0.9) / hh);
   const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
-  const conv = (p: { pts: Pt[]; closed: boolean }): Path => ({ closed: p.closed, nodes: toNodes(p.pts.map((q) => ({ x: (q.x - cx) * k, y: (q.y - cy) * k })), p.closed) });
   const out: EmbObject[] = [];
   for (const it of items) {
-    const paths = it.paths.map(conv).filter((p) => p.nodes.length >= 2);
-    if (!paths.length) continue;
-    const closed = paths.filter((p) => p.closed && p.nodes.length >= 3);
-    const add = (parts: Path[], fill: string | null, stroke: string | null) => {
-      if (!parts.length || (!fill && !stroke)) return;
-      const ci = ensureColor(d, (fill ?? stroke)!);
-      out.push(makeStyledObject(d, parts, !!fill, fill && !asArtwork ? 'tatami' : 'none', ci,
-        stroke && !asArtwork ? 'auto' : 'none', Math.min(8, it.strokeW * k),
-        stroke && !asArtwork ? ensureColor(d, stroke) : ci, fill ? 'SVG fill' : 'SVG outline'));
-    };
-    if (it.fill) add(closed, it.fill, it.stroke);
-    if (it.stroke) add(it.fill ? paths.filter((p) => !p.closed) : paths, null, it.stroke);
-  }
-  if (out.length > 1) {
-    const group = d.nextGroup++;
-    for (const o of out) o.group = group;
+    for (const path of it.paths) for (const n of path.nodes) {
+      n.x = (n.x - cx) * k;
+      n.y = (n.y - cy) * k;
+      for (const h of [n.hi, n.ho]) if (h) { h.x *= k; h.y *= k; }
+    }
+    const parts = it.fill ? splitIslands(it.paths, it.rule) : [it.paths];
+    for (const [part, paths] of parts.entries()) {
+      const closed = paths[0].closed;
+      const ci = ensureColor(d, (it.fill ?? it.stroke)!);
+      const name = it.name ? it.name + (parts.length > 1 ? ` · ${part + 1}` : '') :
+        `${closed ? 'Shape' : 'Line'} ${out.length + 1}`;
+      const o = makeStyledObject(d, paths, closed, it.fill && !asArtwork ? 'tatami' : 'none', ci,
+        it.stroke && !asArtwork ? 'auto' : 'none', Math.min(12, it.strokeW * k),
+        it.stroke ? ensureColor(d, it.stroke) : ci, name);
+      if (it.fill) o.fillRule = it.rule;
+      if (asArtwork && !it.fill) {
+        o.line = true;
+        o.sp.width = Math.min(12, it.strokeW * k);
+      }
+      out.push(o);
+    }
   }
   d.objects.push(...out);
   return out;
 }
 
-function pathData(p: Path): string {
+export function pathData(p: Path): string {
   const n = p.nodes.length;
   if (!n) return '';
   const f = (v: number) => v.toFixed(3);
@@ -177,11 +231,11 @@ export function exportSvg(d: Design, plan: Plan, withStitches: boolean): string 
     if (!o.visible || o.kind === 'manual') continue;
     const c = colorOf(d, o);
     const dd = o.paths.map(pathData).join('');
-    const filled = isFillType(o.sp.type) || (o.sp.type === 'none' && !o.stroke && o.paths.some((p) => p.closed));
+    const filled = hasFill(o);
     const stroke = o.stroke ?? (filled ? null : o);
-    const width = stroke && ['satinline', 'zigzag', 'applique', 'estitch', 'stem'].includes(stroke.sp.type) ? stroke.sp.width : 0.4;
+    const width = stroke ? isLine(o) && o.sp.type === 'none' ? o.sp.width : strokeWidth(stroke.sp) : 0.4;
     const outline = stroke ? ` stroke="${palette(d)[stroke.ci] ?? '#000000'}" stroke-width="${width}" stroke-linejoin="round" stroke-linecap="round"` : '';
-    out.push(`<path d="${dd}" fill="${filled ? c : 'none'}" fill-rule="${o.kind === 'text' ? 'nonzero' : 'evenodd'}"${outline}/>`);
+    out.push(`<path d="${dd}" fill="${filled ? c : 'none'}" fill-rule="${fillRule(o)}"${outline}/>`);
   }
   out.push(`</g>`);
   if (withStitches) {

@@ -28,7 +28,7 @@ import {
   strokeToRings,
   toExPolys,
 } from './geom';
-import { Design, EmbObject, StitchType, clone, colorOf, defaultParams, ensureColor, isFillType, makeObject, applyFabric, palette, STITCH_LABELS } from './model';
+import { Design, EmbObject, StitchType, clone, colorOf, defaultParams, ensureColor, isFillType, makeObject, applyFabric, palette, strokeParams, StrokeChoice, OutlineType, strokeWidth, isLine, fillRule } from './model';
 import { StitchFile } from './io/stitchfile';
 import { ST, JUMP, TRIM, COLOR, STOP, END, Plan, StitchCache, buildPlan } from './stitch/plan';
 import { textPaths } from './text';
@@ -159,9 +159,9 @@ export const ringsOf = (o: EmbObject): Poly[] => {
     const a = flattenPath(o.paths[0]), b = flattenPath(o.paths[1]);
     return [[...a, ...b.reverse()]];
   }
-  if (!isFillType(o.sp.type) && o.sp.type !== 'none' && o.kind === 'shape') {
+  if (isLine(o)) {
     // outlines are shaped by their stroke area
-    const w = ['satinline', 'zigzag', 'estitch', 'stem', 'applique'].includes(o.sp.type) ? o.sp.width : 0.6;
+    const w = strokeWidth(o.sp);
     const out: Poly[] = [];
     for (const p of o.paths) for (const e of strokeToRings(flattenPath(p), w, p.closed)) out.push(...exRings(e));
     return out;
@@ -183,6 +183,8 @@ function exToObject(d: Design, e: ExPoly, like: EmbObject, type?: StitchType): E
   const o = clone(like);
   o.id = d.nextId++;
   o.kind = 'shape';
+  delete o.line;
+  delete o.fillRule;
   delete o.text;
   o.paths = exRings(e).map((r) => polyToPath(r));
   if (type) o.sp = { ...o.sp, type };
@@ -254,7 +256,7 @@ export function removeOverlaps(d: Design, objs: EmbObject[], overlap = 0.8): num
     let clip = toExPolys(above.flatMap(ringsOf), 'nonzero');
     if (overlap > 0) clip = offsetRings(clip.flatMap(exRings), -overlap);
     if (!clip.length) continue;
-    const before = toExPolys(ringsOf(o), o.kind === 'text' ? 'nonzero' : 'evenodd');
+    const before = toExPolys(ringsOf(o), fillRule(o));
     const res = booleanOp(before.flatMap(exRings), clip.flatMap(exRings), 'difference');
     const areaB = before.reduce((s, e) => s + Math.abs(polyArea(e.outer)) - e.holes.reduce((t, h) => t + Math.abs(polyArea(h)), 0), 0);
     const areaA = res.reduce((s, e) => s + Math.abs(polyArea(e.outer)) - e.holes.reduce((t, h) => t + Math.abs(polyArea(h)), 0), 0);
@@ -291,7 +293,7 @@ export function createOffsets(d: Design, objs: EmbObject[], opts: { offset: numb
 export function fillHoles(d: Design, objs: EmbObject[], overlap: number, ci: number): EmbObject[] {
   const out: EmbObject[] = [];
   for (const o of objs) {
-    for (const e of toExPolys(ringsOf(o), o.kind === 'text' ? 'nonzero' : 'evenodd')) {
+    for (const e of toExPolys(ringsOf(o), fillRule(o))) {
       for (const h of e.holes) {
         const grown = overlap !== 0 ? offsetRings([h], overlap) : toExPolys([h]);
         for (const g of grown) out.push(makeObject(d, 'shape', [polyToPath(g.outer)], 'tatami', ci, 'Hole fill'));
@@ -313,7 +315,7 @@ export function breakApart(d: Design, objs: EmbObject[]): EmbObject[] {
     const i = d.objects.indexOf(o);
     let parts: EmbObject[];
     if (isFillType(o.sp.type) || o.sp.type === 'none') {
-      const exs = toExPolys(ringsOf(o), o.kind === 'text' ? 'nonzero' : 'evenodd');
+      const exs = toExPolys(ringsOf(o), fillRule(o));
       if (o.kind === 'text') exs.sort((a, b) => Math.min(...a.outer.map((p) => p.x)) - Math.min(...b.outer.map((p) => p.x)));
       parts = exs.map((e) => exToObject(d, e, o, o.sp.type));
     } else {
@@ -338,7 +340,7 @@ export function knifeObjects(d: Design, objs: EmbObject[], line: Poly): EmbObjec
   const blade = strokeToRings(line, 0.02, false).flatMap(exRings);
   for (const o of objs) {
     if (!isFillType(o.sp.type) && o.sp.type !== 'none') continue;
-    const res = booleanOp(ringsOf(o), blade, 'difference', o.kind === 'text' ? 'nonzero' : 'evenodd', 'nonzero');
+    const res = booleanOp(ringsOf(o), blade, 'difference', fillRule(o), 'nonzero');
     if (res.length < 2) continue;
     const parts = res.filter((e) => Math.abs(polyArea(e.outer)) > 0.3).map((e) => exToObject(d, e, o, o.sp.type));
     const i = d.objects.indexOf(o);
@@ -673,12 +675,13 @@ export interface TraceToObjectsOptions {
   fill: StitchType;
   /** Regions narrower than this (mm) are stitched as satin. 0 disables. */
   satinBelow: number;
-  outline: 'none' | 'run' | 'triple' | 'satinline';
+  outline: 'none' | OutlineType;
+  outlineWidth: number;
+  lineStitch: StrokeChoice;
   outlineColor: string | 'same';
   angleMode: 'fixed' | 'auto' | 'alternate';
   angle: number;
   matchThreads: boolean;
-  perColorObject: boolean;
 }
 
 export const TRACE_OBJECT_DEFAULTS: TraceToObjectsOptions = {
@@ -689,7 +692,8 @@ export const TRACE_OBJECT_DEFAULTS: TraceToObjectsOptions = {
   angleMode: 'auto',
   angle: 45,
   matchThreads: true,
-  perColorObject: false,
+  outlineWidth: 1.5,
+  lineStitch: 'auto',
 };
 
 /** Principal axis angle (degrees) of a node cloud. */
@@ -713,42 +717,39 @@ function principalAngle(pts: Pt[]): number {
 /** Turns a trace result into design objects. */
 export function traceToObjects(d: Design, tr: TraceResult, opt: TraceToObjectsOptions): EmbObject[] {
   const out: EmbObject[] = [];
-  const group = d.nextGroup++;
   let n = 0;
   for (const layer of tr.layers) {
     const hex = opt.matchThreads ? nearestThread(layer.color).rgb : layer.color;
     const ci = ensureColor(d, hex);
-    const mkShape = (paths: Path[], area: number) => {
+    for (const { paths, area, lineWidth, border } of layer.shapes) {
+      if (lineWidth !== undefined) {
+        const sp = strokeParams(d, opt.lineStitch, lineWidth);
+        const line = makeObject(d, 'shape', paths, sp?.type ?? 'none', ci, `Line ${++n}`);
+        line.line = true;
+        if (sp) line.sp = sp;
+        else line.sp.width = lineWidth;
+        out.push(line);
+        continue;
+      }
       const flat = flattenPath(paths[0], 1);
       let perim = 0;
       for (let i = 0; i < flat.length; i++) perim += dist(flat[i], flat[(i + 1) % flat.length]);
-      const width = perim > 0 ? (2 * area) / perim : 99;
-      const narrow = opt.satinBelow > 0 && width * 2 < opt.satinBelow && isFillType(opt.fill);
-      const type: StitchType = narrow ? 'satin' : opt.fill;
-      const o = makeObject(d, 'shape', paths, type, ci, `${STITCH_LABELS[type].split(' ')[0]} ${++n}`);
+      const narrow = perim > 0 && 4 * area / perim < opt.satinBelow && isFillType(opt.fill);
+      const o = makeObject(d, 'shape', paths, narrow ? 'satin' : opt.fill, ci, `Shape ${++n}`);
       if (opt.angleMode === 'fixed') o.sp.angle = opt.angle;
       else if (opt.angleMode === 'alternate') o.sp.angle = n % 2 ? opt.angle : (opt.angle + 90) % 180;
       else {
         const a = principalAngle(flat);
         o.sp.angle = Math.round((((narrow ? a + 90 : a + 45) % 180) + 180) % 180);
       }
-      o.group = group;
-      out.push(o);
-      if (opt.outline !== 'none') {
-        const oc = opt.outlineColor === 'same' ? ci : ensureColor(d, opt.outlineColor);
-        const ol = makeObject(d, 'shape', clone(paths), opt.outline, oc, `Outline ${n}`);
-        ol.group = group;
-        outlines.push(ol);
+      const detected = opt.outline === 'none' ? border : undefined;
+      const sp = detected ? strokeParams(d, opt.lineStitch, detected.width) : strokeParams(d, opt.outline, opt.outlineWidth);
+      if (sp) {
+        const color = detected ? (opt.matchThreads ? nearestThread(detected.color).rgb : detected.color) : opt.outlineColor;
+        o.stroke = { sp, ci: color === 'same' ? ci : ensureColor(d, color) };
       }
-    };
-    const outlines: EmbObject[] = [];
-    if (opt.perColorObject) {
-      const paths = layer.shapes.flatMap((s) => s.paths);
-      if (paths.length) mkShape(paths, layer.shapes.reduce((s, x) => s + x.area, 0));
-    } else {
-      for (const s of layer.shapes) mkShape(s.paths, s.area);
+      out.push(o);
     }
-    out.push(...outlines);
   }
   d.objects.push(...out);
   return out;

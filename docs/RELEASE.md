@@ -1,3 +1,12 @@
+## What's new in MBro 0.2.0
+
+- SVG and bitmap imports open in **Layers**. Drag thumbnails to change sewing order, then choose **Edit** to adjust one layer at a time.
+- Shapes have independent fill and stroke patterns and colours. **Reshape** edits both together. Lines have their own stitch pattern and width.
+- Bitmap tracing detects thin lines and can link a matching border to its fill. Adjust **Trace lines up to** in millimetres or set it to zero to keep filled regions.
+- SVG import preserves Bézier handles, holes and local symbol instances. Disjoint islands appear as separate layers.
+
+Save your design as a `.mbro` project to keep the layers editable.
+
 ## Install MBro
 
 - **Windows x64** — run the `.exe` installer.

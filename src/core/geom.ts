@@ -214,16 +214,16 @@ export function polyCentroid(p: Poly): Pt {
   return { x: x / (p.length || 1), y: y / (p.length || 1) };
 }
 
-/** Even-odd point in polygon test against a set of rings. */
-export function pointInRings(pt: Pt, rings: Poly[]): boolean {
-  let inside = false;
+/** Point in polygon with the same winding rule as the fill engine. */
+export function pointInRings(pt: Pt, rings: Poly[], rule: 'evenodd' | 'nonzero' = 'evenodd'): boolean {
+  let winding = 0;
   for (const r of rings) {
     for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
       const a = r[i], b = r[j];
-      if (a.y > pt.y !== b.y > pt.y && pt.x < ((b.x - a.x) * (pt.y - a.y)) / (b.y - a.y) + a.x) inside = !inside;
+      if (a.y > pt.y !== b.y > pt.y && pt.x < ((b.x - a.x) * (pt.y - a.y)) / (b.y - a.y) + a.x) winding += b.y > a.y ? 1 : -1;
     }
   }
-  return inside;
+  return rule === 'evenodd' ? winding % 2 !== 0 : winding !== 0;
 }
 
 export function distToSegment(p: Pt, a: Pt, b: Pt): { d: number; t: number } {

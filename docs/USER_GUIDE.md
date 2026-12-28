@@ -10,7 +10,7 @@ All measurements are in millimetres. The origin is the centre of the hoop.
 - **Tool rail** (left) – selection, digitizing, lettering, image, knife,
   measure, pan and zoom tools.
 - **Canvas** – the hoop with its sewing field, a 10 mm grid and your design.
-- **Dockers** (right) – *Properties*, *Sequence*, *Threads*, *Design info*.
+- **Dockers** (right) – *Properties*, *Layers*, *Threads*, *Design info*.
 - **Status bar** – hints, pointer position, stitch count, colours, size, zoom.
 
 Navigation: mouse wheel zooms at the pointer, middle button or `Space`+drag
@@ -71,6 +71,26 @@ A closed shape with both gets one object that sews the fill first and the
 stroke on top, each in its own colour. Both can be changed afterwards in
 **Properties** (the *Stroke* section has its own stitch type, width, density,
 underlay and colour).
+
+### Editing an import
+
+**Layers** opens automatically. Every visible vector element or traced
+region has its own row, even when several share a thread. Holes stay with
+their parent. The first imported layer is selected.
+
+1. Click **Edit** beside a thumbnail. Rename the layer in **Name**.
+2. On a shape, choose **Fill stitch** and **Stroke stitch** independently.
+   Use the swatches in each section to change just that part. **No fill**
+   leaves any stroke in place. Turning both off leaves editable artwork.
+3. On a line, choose **Line stitch**. Running stitches wider than a single
+   thread use parallel tracks at roughly 0.4 mm spacing when you set the
+   width explicitly. Motif runs use the motif size. Use **Object ▸ Close
+   shape** on a line with at least three nodes to make it fillable.
+4. Choose **Reshape** or press **H**. Moving a node changes the shape and
+   its attached border together. Use **Earlier** and **Later** or return to
+   **Layers** and drag to the upper or lower half of a row.
+5. Check the **Player** and save a `.mbro` project to retain editable
+   settings. A machine file contains the resulting needle movements.
 
 ### Live stitch preview
 
@@ -198,7 +218,7 @@ selection in regular patterns.
 
 ## 9. Sequence and connectors
 
-The **Sequence** docker lists objects in sewing order. Drag to reorder, or use
+The **Layers** docker lists objects in sewing order. Drag to reorder, or use
 **Layout ▸ Sequence by colour** (fewest thread changes) and **Optimise
 sequence** (shortest travel between objects of the same colour).
 
@@ -317,9 +337,13 @@ To export part of a design, select its objects and open **Export JEF**,
 The stitch count, dimensions, thread sequence and hoop checks update for the
 visible selection. The optional project download still includes all objects.
 
-SVG import reads basic shapes and paths with solid colours. Closed shapes
-can have both a fill and a stroke. Convert text to paths and expand symbols
-before importing. When reopening an SVG exported by MBro, the importer
+SVG import reads basic shapes, compound paths and local symbol instances.
+It keeps Bézier handles, transforms and names where available. Disjoint
+islands are separate. A filled open path has an implicit closing edge, so
+its open stroke gets its own line. A visible gradient stop supplies a single
+editable thread colour. Convert live text to paths and flatten masks, clips,
+patterns and filters before import. Embedded images and external references
+are skipped. When reopening an SVG exported by MBro, the importer
 skips the stitch preview for shapes that already have editable outlines.
 Keep the `.mbro` file for exact stitch settings.
 

@@ -1,7 +1,8 @@
 // Bitmap vectorizer: colour reduction, clean-up and contour tracing.
 // Works on plain RGBA buffers so it can run in the browser or in tests.
 
-import { Path, Poly, Pt, chaikin, exRings, offsetRings, pointInRings, polyArea, simplify } from '../geom';
+import { Path, Poly, Pt, bboxOfPolys, chaikin, exRings, offsetRings, pointInRings, polyArea, simplify } from '../geom';
+import { extractLines } from './lines';
 import { rgbToHex } from '../threads';
 
 export interface RawImage {
@@ -55,6 +56,8 @@ export interface VectorizeParams {
   cornerAngle: number;
   /** Use curve nodes for non-corner points. */
   curves: boolean;
+  /** Maximum width in mm for centreline detection. Zero keeps all fills. */
+  lineMaxMm: number;
   // --- output ---
   layering: 'cutout' | 'stacked';
   /** Shapes are grown by this much (mm) to close gaps between neighbours. */
@@ -66,12 +69,13 @@ export interface VectorizeParams {
 
 export const VECTORIZE_DEFAULTS: VectorizeParams = {
   mode: 'color',
-  maxSize: 600,
+  maxSize: 900,
+  lineMaxMm: 2.5,
   brightness: 0,
   contrast: 0,
   gamma: 1,
   saturation: 0,
-  blur: 1,
+  blur: 0,
   colors: 6,
   quantizer: 'kmeans',
   kmeansIter: 8,
@@ -84,11 +88,11 @@ export const VECTORIZE_DEFAULTS: VectorizeParams = {
   bgColor: '#FFFFFF',
   bgTolerance: 32,
   bgFlood: true,
-  modeFilter: 1,
-  despeckle: 30,
+  modeFilter: 0,
+  despeckle: 10,
   minArea: 1.5,
-  minHole: 1,
-  simplify: 1,
+  minHole: 0.5,
+  simplify: 0.75,
   smoothIter: 1,
   cornerAngle: 55,
   curves: true,
@@ -99,6 +103,9 @@ export const VECTORIZE_DEFAULTS: VectorizeParams = {
 };
 
 export interface TraceShape {
+  /** Set only on single-path centrelines, including unfilled loops. */
+  lineWidth?: number;
+  border?: { color: string; width: number };
   /** paths[0] is the outer boundary, the rest are holes. Coordinates in mm, centred on the origin. */
   paths: Path[];
   area: number;
@@ -118,6 +125,7 @@ export interface TraceResult {
   scale: number;
   nodeCount: number;
   shapeCount: number;
+  lineCount: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -151,11 +159,15 @@ export function adjustImage(img: RawImage, p: VectorizeParams): RawImage {
   }
   const rad = Math.round(p.blur);
   if (rad > 0) {
-    // two box blur passes (approximates a gaussian), premultiplied by nothing: alpha is left alone
+    // Blur premultiplied colour and alpha together, then restore coverage.
+    // Hidden RGB in transparent pixels must not tint the edge of a logo.
+    for (let i = 0; i < out.length; i += 4) {
+      for (let c = 0; c < 3; c++) out[i + c] *= out[i + 3] / 255;
+    }
     for (let pass = 0; pass < 2; pass++) {
       const tmp = new Uint8ClampedArray(out.length);
       for (let y = 0; y < h; y++) {
-        for (let ch = 0; ch < 3; ch++) {
+        for (let ch = 0; ch < 4; ch++) {
           let sum = 0, n = 0;
           for (let x = -rad; x <= rad; x++) if (x >= 0 && x < w) {
             sum += out[(y * w + x) * 4 + ch];
@@ -177,7 +189,7 @@ export function adjustImage(img: RawImage, p: VectorizeParams): RawImage {
       }
       const tmp2 = new Uint8ClampedArray(out.length);
       for (let x = 0; x < w; x++) {
-        for (let ch = 0; ch < 3; ch++) {
+        for (let ch = 0; ch < 4; ch++) {
           let sum = 0, n = 0;
           for (let y = -rad; y <= rad; y++) if (y >= 0 && y < h) {
             sum += tmp[(y * w + x) * 4 + ch];
@@ -197,8 +209,11 @@ export function adjustImage(img: RawImage, p: VectorizeParams): RawImage {
           }
         }
       }
-      for (let i = 3; i < out.length; i += 4) tmp2[i] = out[i];
       out = tmp2;
+    }
+    for (let i = 0; i < out.length; i += 4) {
+      if (out[i + 3]) for (let c = 0; c < 3; c++) out[i + c] *= 255 / out[i + 3];
+      out[i + 3] = src[i + 3];
     }
   }
   return { data: out, width: w, height: h };
@@ -242,7 +257,9 @@ function backgroundMask(img: RawImage, p: VectorizeParams): Uint8Array {
     }
     let best: [number, number, number, number] | null = null;
     for (const e of hist.values()) if (!best || e[0] > best[0]) best = e;
-    if (!best) return bg;
+    // A mostly transparent border or a photo without a dominant border
+    // colour offers no reliable evidence for removing a second background.
+    if (!best || best[0] < (w + h) * 0.6) return bg;
     br = best[1] / best[0];
     bgc = best[2] / best[0];
     bb = best[3] / best[0];
@@ -304,6 +321,16 @@ function quantize(img: RawImage, bg: Uint8Array, p: VectorizeParams): { labels: 
   const gray = p.mode === 'gray';
   // 15 bit histogram
   const cnt = new Float64Array(32768), sr = new Float64Array(32768), sg = new Float64Array(32768), sb = new Float64Array(32768);
+  const blended = (i: number, step: number) => {
+    const a = (i - step) * 4, b = (i + step) * 4;
+    if (data[a + 3] < p.alphaThreshold || data[b + 3] < p.alphaThreshold) return false;
+    const dr = data[b] - data[a], dg = data[b + 1] - data[a + 1], db = data[b + 2] - data[a + 2];
+    const len2 = dr * dr + dg * dg + db * db;
+    if (len2 < 36 * 36) return false;
+    const r = data[i * 4] - data[a], g = data[i * 4 + 1] - data[a + 1], blue = data[i * 4 + 2] - data[a + 2];
+    const t = (dr * r + dg * g + db * blue) / len2;
+    return t > 0.02 && t < 0.98 && (r - dr * t) ** 2 + (g - dg * t) ** 2 + (blue - db * t) ** 2 < 24 * 24;
+  };
   const fillHist = (skipEdges: boolean): number => {
     cnt.fill(0);
     sr.fill(0);
@@ -314,15 +341,11 @@ function quantize(img: RawImage, bg: Uint8Array, p: VectorizeParams): { labels: 
       if (bg[i]) continue;
       let r = data[i * 4], g = data[i * 4 + 1], b = data[i * 4 + 2];
       if (skipEdges) {
-        // pixels on a colour transition are blends of their neighbours: leave them out
+        // A blended edge lies between two different neighbours. A narrow
+        // solid stroke is a local extremum, even when only one pixel wide.
         const x = i % w;
-        const j = x + 1 < w ? i + 1 : i - 1, k2 = i + w < n ? i + w : i - w;
-        const d1 = Math.abs(r - data[j * 4]) + Math.abs(g - data[j * 4 + 1]) + Math.abs(b - data[j * 4 + 2]);
-        const d2 = Math.abs(r - data[k2 * 4]) + Math.abs(g - data[k2 * 4 + 1]) + Math.abs(b - data[k2 * 4 + 2]);
-        const j2 = x > 0 ? i - 1 : i + 1, k3 = i - w >= 0 ? i - w : i + w;
-        const d3 = Math.abs(r - data[j2 * 4]) + Math.abs(g - data[j2 * 4 + 1]) + Math.abs(b - data[j2 * 4 + 2]);
-        const d4 = Math.abs(r - data[k3 * 4]) + Math.abs(g - data[k3 * 4 + 1]) + Math.abs(b - data[k3 * 4 + 2]);
-        if (Math.max(d1, d2, d3, d4) > 36) continue;
+        if ((x > 0 && x + 1 < w && blended(i, 1)) ||
+            (i >= w && i + w < n && blended(i, w))) continue;
       }
       if (gray) r = g = b = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
       const k = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
@@ -416,6 +439,10 @@ function quantize(img: RawImage, bg: Uint8Array, p: VectorizeParams): { labels: 
       palette = palette.map((c, i) => (acc[i][0] > 0 ? [acc[i][1] / acc[i][0], acc[i][2] / acc[i][0], acc[i][3] / acc[i][0]] : c));
     }
   }
+  // Weight merged colours by their support so a rare shade does not
+  // shift the hue of a large field by half the merge threshold.
+  const weights = palette.map(() => 0);
+  for (const k of bins) weights[nearest(mean(k), palette)] += cnt[k];
   // merge similar colours
   if (p.mergeDist > 0) {
     for (;;) {
@@ -429,7 +456,10 @@ function quantize(img: RawImage, bg: Uint8Array, p: VectorizeParams): { labels: 
         }
       }
       if (bi < 0) break;
-      palette[bi] = [(palette[bi][0] + palette[bj][0]) / 2, (palette[bi][1] + palette[bj][1]) / 2, (palette[bi][2] + palette[bj][2]) / 2];
+      const t = weights[bj] / (weights[bi] + weights[bj] || 1);
+      for (let c = 0; c < 3; c++) palette[bi][c] += t * (palette[bj][c] - palette[bi][c]);
+      weights[bi] += weights[bj];
+      weights.splice(bj, 1);
       palette.splice(bj, 1);
     }
   }
@@ -469,13 +499,16 @@ function modeFilter(labels: Int16Array, w: number, h: number, nLabels: number): 
           }
         }
       }
-      out[y * w + x] = bc >= 5 ? best : labels[y * w + x];
+      const i = y * w + x, current = labels[i];
+      // A one-pixel ridge has a minority colour even on a perfect line.
+      const ridge = current >= 0 && counts[current + 1] <= 3 && counts[current + 1] >= 2;
+      out[i] = bc >= 5 && !ridge ? best : current;
     }
   }
   return out;
 }
 
-function despeckle(labels: Int16Array, w: number, h: number, minPx: number, nLabels: number) {
+function despeckle(labels: Int16Array, w: number, h: number, minPx: number, nLabels: number, diagonal: boolean) {
   if (minPx <= 1) return;
   const comp = new Int32Array(w * h).fill(-1);
   const stack: number[] = [];
@@ -505,6 +538,12 @@ function despeckle(labels: Int16Array, w: number, h: number, minPx: number, nLab
       if (x < w - 1) visit(i + 1);
       if (y > 0) visit(i - w);
       if (y < h - 1) visit(i + w);
+      if (diagonal && l >= 0) {
+        if (x && y && labels[i - w - 1] === l) visit(i - w - 1);
+        if (x && y + 1 < h && labels[i + w - 1] === l) visit(i + w - 1);
+        if (x + 1 < w && y && labels[i - w + 1] === l) visit(i - w + 1);
+        if (x + 1 < w && y + 1 < h && labels[i + w + 1] === l) visit(i + w + 1);
+      }
     }
     if (members.length < minPx) {
       let best = -2, bv = 0;
@@ -576,13 +615,42 @@ function midpoints(loop: Poly): Poly {
   return out;
 }
 
-function toNodes(poly: Poly, p: VectorizeParams): Path {
+// Recognise round outlines only when the vertices AND the edges agree.
+// Four cubic segments keep a circular badge easy to edit at any resolution.
+function fitEllipse(poly: Poly, tolerance: number): Path | null {
+  if (poly.length < 12) return null;
+  const b = bboxOfPolys([poly]);
+  const x = (b.x0 + b.x1) / 2, y = (b.y0 + b.y1) / 2;
+  const a = (b.x1 - b.x0) / 2, h = (b.y1 - b.y0) / 2;
+  if (Math.min(a, h) < Math.max(5 * tolerance, Math.max(a, h) / 3)) return null;
+  const factor = Math.sqrt(Math.abs(polyArea(poly)) / (Math.PI * a * h));
+  if (Math.abs(factor - 1) > 0.04) return null;
+  const rx = a * factor, ry = h * factor;
+  const fits = (u: number, v: number) => Math.abs(Math.hypot((u - x) / rx, (v - y) / ry) - 1) * Math.max(rx, ry) <= tolerance;
+  for (let i = 0; i < poly.length; i++) {
+    const p = poly[i], q = poly[(i + 1) % poly.length];
+    if (!fits(p.x, p.y) || !fits((p.x + q.x) / 2, (p.y + q.y) / 2)) return null;
+  }
+  const k = 4 * (Math.SQRT2 - 1) / 3;
+  return { closed: true, nodes: [
+    { x: x + rx, y, hi: { x: 0, y: -k * ry }, ho: { x: 0, y: k * ry } },
+    { x, y: y + ry, hi: { x: k * rx, y: 0 }, ho: { x: -k * rx, y: 0 } },
+    { x: x - rx, y, hi: { x: 0, y: k * ry }, ho: { x: 0, y: -k * ry } },
+    { x, y: y - ry, hi: { x: -k * rx, y: 0 }, ho: { x: k * rx, y: 0 } },
+  ] };
+}
+
+function toNodes(poly: Poly, p: VectorizeParams, scale: number, closed = true): Path {
+  if (p.curves && closed) {
+    const ellipse = fitEllipse(poly, scale * Math.min(1.5, 0.6 + p.simplify));
+    if (ellipse) return ellipse;
+  }
   const n = poly.length;
   const cos = Math.cos((p.cornerAngle * Math.PI) / 180);
   return {
-    closed: true,
+    closed,
     nodes: poly.map((q, i) => {
-      if (!p.curves) return { x: q.x, y: q.y };
+      if (!p.curves || (!closed && (i === 0 || i === n - 1))) return { x: q.x, y: q.y };
       const a = poly[(i - 1 + n) % n], b = poly[(i + 1) % n];
       const ux = q.x - a.x, uy = q.y - a.y, vx = b.x - q.x, vy = b.y - q.y;
       const lu = Math.hypot(ux, uy) || 1, lv = Math.hypot(vx, vy) || 1;
@@ -603,7 +671,8 @@ export function vectorize(input: RawImage, p: VectorizeParams): TraceResult {
   let labels = q.labels;
   const nL = q.palette.length;
   for (let i = 0; i < p.modeFilter; i++) labels = modeFilter(labels, w, h, nL);
-  despeckle(labels, w, h, p.despeckle, nL);
+  const detect = p.lineMaxMm >= p.widthMm / w && p.layering === 'cutout';
+  despeckle(labels, w, h, p.despeckle, nL, detect);
 
   const scale = p.widthMm / w; // mm per pixel
   const pix = new Array<number>(nL).fill(0);
@@ -628,7 +697,8 @@ export function vectorize(input: RawImage, p: VectorizeParams): TraceResult {
   const refSign = Math.sign(polyArea([{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }]));
   const ox = (w * scale) / 2, oy = (h * scale) / 2;
   const layers: TraceLayer[] = [];
-  let nodeCount = 0, shapeCount = 0;
+  let nodeCount = 0, shapeCount = 0, lineCount = 0;
+  const lines = detect ? extractLines(labels, w, h, p.lineMaxMm / scale, p.simplify, Math.max(p.despeckle, Math.min(0.5, p.minArea) / (scale * scale))) : null;
   const rank = new Int16Array(nL).fill(-1);
   order.forEach((l, k) => (rank[l] = k));
 
@@ -644,13 +714,22 @@ export function vectorize(input: RawImage, p: VectorizeParams): TraceResult {
     const outers: { poly: Poly; area: number; holes: Poly[] }[] = [];
     const holes: Poly[] = [];
     for (const raw of loops) {
-      let poly = midpoints(raw).map((q2) => ({ x: q2.x * scale - ox, y: q2.y * scale - oy }));
+      // Preserve precise square corners for axis-aligned rectangular regions.
+      const corners = raw.filter((_, i) => {
+        const a = raw[(i + raw.length - 1) % raw.length], b = raw[(i + 1) % raw.length];
+        return a.x !== b.x && a.y !== b.y;
+      });
+      const rect = corners.length === 4;
+      let poly = (rect ? corners : midpoints(raw)).map((q2) => ({ x: q2.x * scale - ox, y: q2.y * scale - oy }));
       const signed = polyArea(poly);
       const area = Math.abs(signed);
       const isOuter = Math.sign(signed) === refSign;
       if (area < (isOuter ? p.minArea : p.minHole)) continue;
-      if (p.smoothIter > 0) poly = chaikin(poly, p.smoothIter, true);
-      poly = simplify(poly, p.simplify * scale, true);
+      if (!rect && p.smoothIter > 0) poly = chaikin(poly, p.smoothIter, true);
+      if (!rect) {
+        const reduced = simplify(poly, p.simplify * scale, true);
+        poly = reduced.length >= 3 ? reduced : simplify(poly, 0.2 * scale, true);
+      }
       if (poly.length < 3) continue;
       if (isOuter) outers.push({ poly, area, holes: [] });
       else holes.push(poly);
@@ -668,12 +747,19 @@ export function vectorize(input: RawImage, p: VectorizeParams): TraceResult {
         groups = offsetRings([o.poly, ...o.holes], p.overlap).map((e) => exRings(e).map((r) => simplify(r, 0.04, true)));
       }
       for (const g of groups) {
-        const paths = g.filter((r) => r.length >= 3).map((r) => toNodes(r, p));
+        const paths = g.filter((r) => r.length >= 3).map((r) => toNodes(r, p, scale));
         if (!paths.length) continue;
         for (const pa of paths) nodeCount += pa.nodes.length;
         shapes.push({ paths, area: o.area });
         shapeCount++;
       }
+    }
+    for (const line of lines?.get(label) ?? []) {
+      const nodes = line.path.nodes.map(({ x, y }) => ({ x: x * scale - ox, y: y * scale - oy }));
+      const path = toNodes(nodes, p, scale, line.path.closed);
+      shapes.push({ paths: [path], area: 0, lineWidth: line.width * scale });
+      nodeCount += nodes.length;
+      lineCount++;
     }
     if (shapes.length) {
       const c = q.palette[label];
@@ -681,5 +767,5 @@ export function vectorize(input: RawImage, p: VectorizeParams): TraceResult {
     }
   });
 
-  return { layers, preview: { data: prev, width: w, height: h }, scale, nodeCount, shapeCount };
+  return { layers, preview: { data: prev, width: w, height: h }, scale, nodeCount, shapeCount, lineCount };
 }

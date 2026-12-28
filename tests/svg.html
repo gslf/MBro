@@ -4,7 +4,7 @@
 <title>MBro SVG browser checks</title>
 <pre id="result">Checking browser SVG support…</pre>
 <script type="module">
-  import { newDesign } from '../src/core/model.ts';
+  import { isLine, newDesign, palette } from '../src/core/model.ts';
   import { buildPlan, StitchCache } from '../src/core/stitch/plan.ts';
   import { exportSvg, importSvg } from '../src/ui/svgio.ts';
 
@@ -30,6 +30,30 @@
     check(copy.length === 1 && copy[0].stroke, 'Re-import duplicated the preview or lost the stroke');
     const paths = importSvg(newDesign(), '<svg><path d="M0 0 L40 0 L40 30 Z M15 5 L20 5 L20 10 Z"/></svg>', false);
     check(paths[0]?.paths.length === 2, 'Expected a compound path from an HTML snippet');
+    const layers = newDesign();
+    const imported = importSvg(layers, `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="90">
+      <defs>
+        <symbol id="dot" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></symbol>
+        <linearGradient id="tint"><stop stop-color="#aa4411"/></linearGradient>
+      </defs>
+      <g transform="translate(5,5)" fill="red">
+        <path id="Badge" fill-rule="evenodd" d="M0 0h40v40h-40z m5 5h10v10h-10z M50 0h20v20h-20z"/>
+        <path id="Stems" fill="none" stroke="blue" d="M0 50c15 12 35 10 40 0m20 0h30"/>
+        <use href="#dot" x="85" width="20" height="20"/>
+        <use href="#dot" x="110" width="20" height="20"/>
+        <rect x="110" y="40" width="20" height="20" fill="url(#tint)"/>
+        <rect x="135" y="40" width="20" height="20" fill="none" stroke="green"/>
+      </g>
+    </svg>`, false);
+    check(imported.length === 8 && imported.every(o => o.group === 0), 'Expected eight independent layers, got ' + imported.length);
+    const [badge, island, stem, stem2, dot, dot2, gradient, border] = imported;
+    check(badge.paths.length === 2 && island.paths.length === 1 && badge.name.startsWith('Badge'), 'Incorrect islands or labels');
+    check(isLine(stem) && isLine(stem2) && stem.paths[0].nodes[0].ho && !stem.stroke, 'Lost curve or merged lines');
+    check(dot.paths[0].nodes.length === 4 && dot2.paths[0].nodes[0].x > dot.paths[0].nodes[0].x, 'Lost local symbol geometry');
+    check(palette(layers)[gradient.ci] === '#AA4411', 'Lost gradient stop');
+    check(border.sp.type === 'none' && border.stroke && !isLine(border), 'Expected an editable hollow shape');
+    const mixed = importSvg(newDesign(), '<svg><path d="M0 0h30v30h-30z M40 0h20" stroke="red"/></svg>', false);
+    check(mixed.length === 2 && mixed[0].stroke && isLine(mixed[1]), 'Mixed paths must retain the shape stroke');
     check(!document.querySelector('iframe'), 'Temporary frame was left behind');
     result.textContent = 'PASS';
   } catch (error) {

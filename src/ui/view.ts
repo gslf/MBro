@@ -1,7 +1,7 @@
 // Canvas viewport: renders hoop, artwork, object shapes and stitches.
 
 import { Path, Pt, bboxValid, flattenPath, pointInRings, nearestOnPoly, segmentBezier } from '../core/geom';
-import { Design, EmbObject, colorOf, hoopSize, isFillType } from '../core/model';
+import { Design, EmbObject, colorOf, hoopSize, fillRule, hasFill, isLine, palette, strokeWidth } from '../core/model';
 import { objectBBox, selectionBBox } from '../core/ops';
 import { COLOR, END, JUMP, Plan, ST, STOP, TRIM } from '../core/stitch/plan';
 import { luminance, shade } from '../core/threads';
@@ -118,8 +118,9 @@ export class View {
       const o = objs[i];
       if (!o.visible || o.locked) continue;
       const b = objectBBox(o);
-      const grow = tol + (isFillType(o.sp.type) ? 0 : o.sp.width);
-      if (p.x < b.x0 - grow || p.x > b.x1 + grow || p.y < b.y0 - grow || p.y > b.y1 + grow) continue;
+      const stroke = o.stroke?.sp ?? (isLine(o) ? o.sp : undefined);
+      const reach = Math.max(tol, stroke ? strokeWidth(stroke) / (stroke.type === 'estitch' ? 1 : 2) : 0);
+      if (p.x < b.x0 - reach || p.x > b.x1 + reach || p.y < b.y0 - reach || p.y > b.y1 + reach) continue;
       if (o.kind === 'manual') {
         for (const pa of o.paths) if (pa.nodes.length > 1 && nearestOnPoly(p, pa.nodes, false).d < tol) return o;
         continue;
@@ -129,10 +130,9 @@ export class View {
         if (pointInRings(p, [[...a, ...bb.reverse()]])) return o;
         continue;
       }
-      const filled = isFillType(o.sp.type) || o.sp.type === 'none' || o.kind === 'text';
+      const filled = hasFill(o) || o.kind === 'text';
       const polys = o.paths.map((pa) => flattenPath(pa, 1));
-      if (filled && pointInRings(p, polys)) return o;
-      const reach = Math.max(tol, ['satinline', 'zigzag', 'stem', 'applique'].includes(o.sp.type) ? o.sp.width / 2 : o.sp.type === 'estitch' || o.sp.type === 'motifrun' ? Math.max(o.sp.width, o.sp.motifSize / 2) : 0);
+      if (filled && pointInRings(p, polys, fillRule(o))) return o;
       for (let k = 0; k < polys.length; k++) {
         if (polys[k].length > 1 && nearestOnPoly(p, polys[k], o.paths[k].closed).d < reach) return o;
       }
@@ -250,15 +250,16 @@ export class View {
     } else {
       for (const p of o.paths) this.tracePath(ctx, p);
     }
-    const artwork = o.sp.type === 'none';
-    if (artwork && (isFillType('tatami') && o.paths.some((p) => p.closed))) {
+    const artwork = o.sp.type === 'none' && !o.stroke;
+    if (artwork && !selected && hasFill(o)) {
       ctx.globalAlpha = 0.45;
       ctx.fillStyle = color;
-      ctx.fill('evenodd');
+      ctx.fill(fillRule(o));
       ctx.globalAlpha = 1;
     }
-    ctx.lineWidth = (selected ? 1.6 : 1) / this.zoom;
-    ctx.strokeStyle = selected ? '#ff3d8b' : artwork ? color : luminance(color) > 0.75 ? '#555c' : color;
+    const edge = o.stroke ? palette(d)[o.stroke.ci] ?? color : color;
+    ctx.lineWidth = artwork && isLine(o) && !selected ? o.sp.width : (selected ? 1.6 : 1) / this.zoom;
+    ctx.strokeStyle = selected ? '#ff3d8b' : artwork ? color : luminance(edge) > 0.75 ? '#555c' : edge;
     if (!selected && !artwork) ctx.setLineDash([4 / this.zoom, 3 / this.zoom]);
     ctx.stroke();
     ctx.setLineDash([]);
@@ -398,7 +399,7 @@ export class View {
     }
 
     // artwork-only objects are always drawn
-    for (const o of d.objects) if (o.visible && o.sp.type === 'none') this.drawShape(ctx, d, o, false);
+    for (const o of d.objects) if (o.visible && o.sp.type === 'none' && !o.stroke) this.drawShape(ctx, d, o, false);
 
     // stitches
     const plan = app.plan;
@@ -474,8 +475,8 @@ export class View {
 
     // object shapes
     for (const o of d.objects) {
-      if (!o.visible || o.sp.type === 'none') continue;
       const sel = app.sel.has(o.id);
+      if (!o.visible || (o.sp.type === 'none' && !o.stroke && !sel)) continue;
       if (sel || app.show.shapes || !app.show.stitches || (app.dragging && sel)) this.drawShape(ctx, d, o, sel);
     }
 
